@@ -12,6 +12,10 @@ from . import alerting, billing, logstore, uptime
 from .config import get_settings
 from .db import session_factory, utcnow
 from .models import (
+    AppMetricPoint,
+    ContainerStat,
+    ProcessSnapshot,
+    RumEvent,
     BillingEvent,
     ContainerEvent,
     ContainerDailyLogFile,
@@ -134,8 +138,14 @@ def metric_retention(db: Session) -> dict:
     svc = db.execute(delete(ServiceSample).where(ServiceSample.ts < now - timedelta(days=s.metric_retention_days))).rowcount
     ev = db.execute(delete(ContainerEvent).where(ContainerEvent.ts < now - timedelta(days=s.metric_retention_days))).rowcount
     sp = db.execute(delete(Span).where(Span.start_ts < now - timedelta(days=s.span_retention_days))).rowcount
+    mcut = now - timedelta(days=s.metric_retention_days)
+    ps = db.execute(delete(ProcessSnapshot).where(ProcessSnapshot.ts < now - timedelta(days=min(7, s.metric_retention_days)))).rowcount
+    cs = db.execute(delete(ContainerStat).where(ContainerStat.ts < mcut)).rowcount
+    amp = db.execute(delete(AppMetricPoint).where(AppMetricPoint.ts < mcut)).rowcount
+    rum = db.execute(delete(RumEvent).where(RumEvent.ts < now - timedelta(days=s.span_retention_days))).rowcount
     db.commit()
-    return {"metrics": m, "heartbeats": h, "jobs": j, "monitor_checks": chk, "service_samples": svc, "container_events": ev, "spans": sp}
+    return {"metrics": m, "heartbeats": h, "jobs": j, "monitor_checks": chk, "service_samples": svc, "container_events": ev, "spans": sp,
+            "process_snapshots": ps, "container_stats": cs, "app_metrics": amp, "rum_events": rum}
 
 
 def subscription_reconcile(db: Session) -> dict:

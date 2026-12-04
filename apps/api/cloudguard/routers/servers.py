@@ -10,7 +10,7 @@ from .. import audit, billing, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
-from ..models import AgentCredential, Container, ContainerDailyLogFile, ContainerEvent, EnrollmentToken, Organization, Server, ServerMetric, ServiceInstance, ServiceSample
+from ..models import AgentCredential, Container, ContainerDailyLogFile, ContainerEvent, ContainerStat, ProcessSnapshot, EnrollmentToken, Organization, Server, ServerMetric, ServiceInstance, ServiceSample
 from ..schemas import EnrollTokenIn, LogCollectionIn, ServerPatchIn
 from ..security import new_token, token_hash
 
@@ -33,7 +33,7 @@ def server_out(srv: Server, latest: ServerMetric | None = None, containers: int 
         "status": srv.status, "connection": connection_state(srv), "last_seen_at": srv.last_seen_at, "last_metrics_at": srv.last_metrics_at,
         "docker_available": srv.docker_available, "docker_version": srv.docker_version, "docker_error": srv.docker_error,
         "log_collection_enabled": srv.log_collection_enabled, "collect_interval": srv.collect_interval, "created_at": srv.created_at,
-        "offline_after_seconds": get_settings().offline_after_seconds,
+        "offline_after_seconds": get_settings().offline_after_seconds, "platform": srv.platform,
     }
     if org is not None:
         d["log_collection_effective"] = srv.log_collection_enabled and org.log_collection_enabled
@@ -49,7 +49,9 @@ def metric_out(m: ServerMetric) -> dict:
         "ts": m.ts, "cpu_percent": m.cpu_percent, "mem_percent": m.mem_percent, "mem_total": m.mem_total, "mem_used": m.mem_used,
         "mem_available": m.mem_available, "swap_percent": m.swap_percent, "load1": m.load1, "load5": m.load5, "load15": m.load15,
         "uptime_seconds": m.uptime_seconds, "disk_percent_max": m.disk_percent_max, "disks": m.disks or [], "interfaces": m.interfaces or [],
-        "net_rx_rate": m.net_rx_rate, "net_tx_rate": m.net_tx_rate,
+        "net_rx_rate": m.net_rx_rate, "net_tx_rate": m.net_tx_rate, "cpu_breakdown": m.cpu_breakdown, "cores": m.cores,
+        "swap_total": m.swap_total, "swap_used": m.swap_used, "mem_cached": m.mem_cached, "mem_buffers": m.mem_buffers,
+        "disk_io": m.disk_io or [], "tcp": m.tcp, "procs_total": m.procs_total,
     }
 
 
@@ -172,8 +174,16 @@ def metrics(server_id: uuid.UUID, range: Literal["1h", "6h", "24h", "7d"] = "6h"
             """
             SELECT date_bin(make_interval(secs => :bucket), ts, TIMESTAMPTZ '2000-01-01') AS bucket_ts,
                    avg(cpu_percent) cpu, avg(mem_percent) mem, max(disk_percent_max) disk,
-                   avg(load1) load1, avg(net_rx_rate) rx, avg(net_tx_rate) tx
+                   avg(load1) load1, avg(net_rx_rate) rx, avg(net_tx_rate) tx, avg(swap_percent) swap,
+                   avg((cpu_breakdown->>'user')::float) c_user, avg((cpu_breakdown->>'system')::float) c_system,
+                   avg((cpu_breakdown->>'iowait')::float) c_iowait, avg((cpu_breakdown->>'steal')::float) c_steal,
+                   avg(dio.r) disk_read, avg(dio.w) disk_write, max(dio.u) disk_util,
+                   avg((tcp->>'established')::float) tcp_est
             FROM server_metrics
+            LEFT JOIN LATERAL (
+                SELECT sum((d->>'read_bps')::float) r, sum((d->>'write_bps')::float) w, max((d->>'util')::float) u
+                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(disk_io) = 'array' THEN disk_io ELSE '[]'::jsonb END) d
+            ) dio ON true
             WHERE server_id = :sid AND organization_id = :oid AND ts >= :since
             GROUP BY 1 ORDER BY 1 LIMIT 2000
             """
@@ -183,7 +193,9 @@ def metrics(server_id: uuid.UUID, range: Literal["1h", "6h", "24h", "7d"] = "6h"
     r2 = lambda v: None if v is None else round(float(v), 2)  # noqa: E731
     return {
         "range": range, "bucket_seconds": bucket, "since": since, "now": utcnow(),
-        "points": [{"ts": r.bucket_ts, "cpu_percent": r2(r.cpu), "mem_percent": r2(r.mem), "disk_percent": r2(r.disk), "load1": r2(r.load1), "net_rx_rate": r2(r.rx), "net_tx_rate": r2(r.tx)} for r in rows],
+        "points": [{"ts": r.bucket_ts, "cpu_percent": r2(r.cpu), "mem_percent": r2(r.mem), "disk_percent": r2(r.disk), "load1": r2(r.load1), "net_rx_rate": r2(r.rx), "net_tx_rate": r2(r.tx),
+                    "swap_percent": r2(r.swap), "cpu_user": r2(r.c_user), "cpu_system": r2(r.c_system), "cpu_iowait": r2(r.c_iowait), "cpu_steal": r2(r.c_steal),
+                    "disk_read_bps": r2(r.disk_read), "disk_write_bps": r2(r.disk_write), "disk_util": r2(r.disk_util), "tcp_established": r2(r.tcp_est)} for r in rows],
     }
 
 
@@ -251,3 +263,60 @@ def server_events(server_id: uuid.UUID, hours: int = 24, ctx: OrgCtx = Depends(o
         .where(ContainerEvent.server_id == srv.id, ContainerEvent.ts >= utcnow() - timedelta(hours=hours)).order_by(ContainerEvent.ts.desc()).limit(200)
     ).all()
     return {"items": [{"ts": e.ts, "event": e.event, "container_id": str(e.container_id), "container": name, "data": e.data} for e, name in rows]}
+
+
+@router.get("/servers/{server_id}/processes")
+def server_processes(server_id: uuid.UUID, at: str | None = None, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Latest process list, or the one closest before `at` (ISO time) for incident look-back."""
+    from datetime import datetime
+
+    srv = get_server(db, ctx, server_id)
+    q = select(ProcessSnapshot).where(ProcessSnapshot.server_id == srv.id, ProcessSnapshot.organization_id == ctx.org_id)
+    if at:
+        try:
+            q = q.where(ProcessSnapshot.ts <= datetime.fromisoformat(at.replace("Z", "+00:00")))
+        except ValueError:
+            raise HTTPException(422, "at must be an ISO timestamp")
+    snap = db.scalar(q.order_by(ProcessSnapshot.ts.desc()).limit(1))
+    if snap is None:
+        return {"ts": None, "total": None, "items": []}
+    return {"ts": snap.ts, "total": snap.total, "items": snap.processes}
+
+
+def _stat_out(st: ContainerStat | None) -> dict | None:
+    if st is None:
+        return None
+    return {"ts": st.ts, "cpu_percent": st.cpu_percent, "mem_used": st.mem_used, "mem_limit": st.mem_limit, "net_rx_rate": st.net_rx_rate,
+            "net_tx_rate": st.net_tx_rate, "blk_read_rate": st.blk_read_rate, "blk_write_rate": st.blk_write_rate, "pids": st.pids}
+
+
+@router.get("/servers/{server_id}/container-stats")
+def server_container_stats(server_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Latest resource usage per live container on a host."""
+    srv = get_server(db, ctx, server_id)
+    sub = (select(ContainerStat.container_id, func.max(ContainerStat.ts).label("ts"))
+           .where(ContainerStat.server_id == srv.id, ContainerStat.ts >= utcnow() - timedelta(minutes=15)).group_by(ContainerStat.container_id).subquery())
+    rows = db.execute(select(ContainerStat, Container.name).join(sub, (ContainerStat.container_id == sub.c.container_id) & (ContainerStat.ts == sub.c.ts))
+                      .join(Container, Container.id == ContainerStat.container_id).where(Container.removed_at.is_(None))).all()
+    return {"items": sorted(({"container_id": str(st.container_id), "name": name, **_stat_out(st)} for st, name in rows), key=lambda x: -(x["cpu_percent"] or 0))}
+
+
+@router.get("/containers/{container_id}/stats")
+def container_stats(container_id: uuid.UUID, range: Literal["1h", "6h", "24h", "7d"] = "6h", ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    c, _ = get_container(db, ctx, container_id)
+    span, bucket = RANGES[range]
+    since = utcnow() - timedelta(seconds=span)
+    rows = db.execute(
+        text(
+            """
+            SELECT date_bin(make_interval(secs => :bucket), ts, TIMESTAMPTZ '2000-01-01') AS bucket_ts, avg(cpu_percent) cpu, avg(mem_used) mem,
+                   max(mem_limit) lim, avg(net_rx_rate) rx, avg(net_tx_rate) tx, avg(blk_read_rate) br, avg(blk_write_rate) bw, max(pids) pids
+            FROM container_stats WHERE container_id = :cid AND organization_id = :oid AND ts >= :since GROUP BY 1 ORDER BY 1 LIMIT 2000
+            """
+        ),
+        {"bucket": bucket, "cid": c.id, "oid": ctx.org_id, "since": since},
+    ).all()
+    r2 = lambda v: None if v is None else round(float(v), 2)  # noqa: E731
+    return {"range": range, "bucket_seconds": bucket, "points": [
+        {"ts": r.bucket_ts, "cpu_percent": r2(r.cpu), "mem_used": r2(r.mem), "mem_limit": r.lim, "net_rx_rate": r2(r.rx), "net_tx_rate": r2(r.tx),
+         "blk_read_rate": r2(r.br), "blk_write_rate": r2(r.bw), "pids": r.pids} for r in rows]}

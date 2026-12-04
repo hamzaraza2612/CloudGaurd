@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
 STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
 DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
@@ -205,6 +205,9 @@ class Docker:
             })
         return out
 
+    def stats(self, docker_id: str) -> dict:
+        return self.get(f"/containers/{docker_id}/stats?stream=false&one-shot=true")
+
     def logs(self, docker_id: str, since: tuple[int, int], tty: bool, cap: int):
         """Yields (stream, raw_line_bytes) incrementally, reading at most `cap` bytes."""
         q = urllib.parse.urlencode({"stdout": 1, "stderr": 1, "timestamps": 1, "follow": 0, "since": f"{since[0]}.{since[1]:09d}"})
@@ -239,24 +242,136 @@ class Docker:
             c.close()
 
 
+class ContainerStats:
+    """Per-container CPU %, memory, network and block I/O rates from the Docker stats API."""
+
+    def __init__(self, docker: "Docker"):
+        self.docker = docker
+        self.prev: dict[str, tuple[float, dict]] = {}
+
+    @staticmethod
+    def raw(st: dict) -> dict:
+        cpu = st.get("cpu_stats") or {}
+        mem = st.get("memory_stats") or {}
+        mstats = mem.get("stats") or {}
+        cache = mstats.get("inactive_file", mstats.get("total_inactive_file", mstats.get("cache", 0))) or 0
+        nets = st.get("networks") or {}
+        blk = (st.get("blkio_stats") or {}).get("io_service_bytes_recursive") or []
+        ncpu = cpu.get("online_cpus") or len((cpu.get("cpu_usage") or {}).get("percpu_usage") or []) or 1
+        return {
+            "cpu_total": (cpu.get("cpu_usage") or {}).get("total_usage", 0), "system": cpu.get("system_cpu_usage", 0), "ncpu": ncpu,
+            "mem_used": max(0, (mem.get("usage") or 0) - cache), "mem_limit": mem.get("limit") or 0,
+            "rx": sum(n.get("rx_bytes", 0) for n in nets.values()), "tx": sum(n.get("tx_bytes", 0) for n in nets.values()),
+            "blk_r": sum(b.get("value", 0) for b in blk if str(b.get("op", "")).lower() == "read"),
+            "blk_w": sum(b.get("value", 0) for b in blk if str(b.get("op", "")).lower() == "write"),
+            "pids": (st.get("pids_stats") or {}).get("current"),
+        }
+
+    def sample(self, containers: list[dict], limit: int = 100) -> list[dict]:
+        out, now, alive = [], time.monotonic(), set()
+        for c in [c for c in containers if c.get("state") == "running"][:limit]:
+            did = c["docker_id"]
+            alive.add(did)
+            try:
+                r = self.raw(self.docker.stats(did))
+            except Exception:
+                continue
+            item = {"docker_id": did, "ts": utcnow().isoformat(), "mem_used": r["mem_used"], "mem_limit": r["mem_limit"], "pids": r["pids"]}
+            p = self.prev.get(did)
+            if p and now > p[0]:
+                dt, q = now - p[0], p[1]
+                dsys, dcpu = r["system"] - q["system"], r["cpu_total"] - q["cpu_total"]
+                if dsys > 0 and dcpu >= 0:
+                    item["cpu_percent"] = round(100.0 * dcpu / dsys * r["ncpu"], 2)
+                for k, name in (("rx", "net_rx_rate"), ("tx", "net_tx_rate"), ("blk_r", "blk_read_rate"), ("blk_w", "blk_write_rate")):
+                    if r[k] >= q[k]:
+                        item[name] = round((r[k] - q[k]) / dt, 1)
+            self.prev[did] = (now, r)
+            out.append(item)
+        for did in list(self.prev):
+            if did not in alive:
+                self.prev.pop(did, None)
+        return out
+
+
 # ---------------------------------------------------------------- metrics
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+SENSITIVE_ARG = ("pass", "secret", "token", "key", "auth", "credential", "pwd")
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _cpu_pct(cur: list[int], prev: list[int] | None) -> dict | None:
+    if prev is None:
+        return None
+    d = [max(0, a - b) for a, b in zip(cur, prev)]
+    total = sum(d[:8])
+    if total <= 0:
+        return None
+    return {f: round(100.0 * d[i] / total, 2) for i, f in enumerate(CPU_FIELDS) if i < len(d)}
+
+
+def redact_cmdline(args: list[str]) -> str:
+    """Executable plus a few arguments; values of anything that looks like a secret are removed."""
+    out, hide_next = [], False
+    for a in args[:12]:
+        low = a.lower()
+        if hide_next:
+            out.append("***")
+            hide_next = False
+            continue
+        if any(k in low for k in SENSITIVE_ARG):
+            if "=" in a:
+                out.append(a.split("=", 1)[0] + "=***")
+            else:
+                out.append(a)
+                hide_next = a.startswith("-")
+            continue
+        if "://" in a and "@" in a:  # credentials in URLs
+            a = a.split("://", 1)[0] + "://***@" + a.rsplit("@", 1)[1]
+        out.append(a)
+    return " ".join(out)[:300]
+
+
 class Metrics:
-    def __init__(self):
+    def __init__(self, processes: bool = True):
         self.prev_cpu = None
+        self.prev_cores: list | None = None
         self.prev_net = None
+        self.prev_ifaces: dict = {}
+        self.prev_io: tuple[float, dict] | None = None
+        self.prev_procs: tuple[float, dict] | None = None
+        self.processes_enabled = processes
+        self._users: dict[int, str] = {}
 
     @staticmethod
     def _read(path: str) -> str:
         with open(path) as f:
             return f.read()
 
+    def _cpu_lines(self) -> tuple[list[int], list[list[int]]]:
+        total, cores = [], []
+        for ln in self._read("/proc/stat").splitlines():
+            if ln.startswith("cpu "):
+                total = [int(x) for x in ln.split()[1:9]]
+            elif ln.startswith("cpu") and ln[3:4].isdigit():
+                cores.append([int(x) for x in ln.split()[1:9]])
+        return total, cores
+
     def cpu(self) -> float | None:
-        vals = [int(x) for x in self._read("/proc/stat").splitlines()[0].split()[1:]]
-        idle, total = vals[3] + (vals[4] if len(vals) > 4 else 0), sum(vals[:8])
-        prev, self.prev_cpu = self.prev_cpu, (idle, total)
-        if prev is None or total == prev[1]:
-            return None
-        return round(100.0 * (1 - (idle - prev[0]) / (total - prev[1])), 2)
+        b = self.cpu_breakdown()
+        return None if b is None else round(100.0 - b.get("idle", 0) - b.get("iowait", 0), 2)
+
+    def cpu_breakdown(self) -> dict | None:
+        total, cores = self._cpu_lines()
+        prev, self.prev_cpu = self.prev_cpu, total
+        prev_cores, self.prev_cores = self.prev_cores, cores
+        self._last_cores = []
+        if prev_cores and len(prev_cores) == len(cores):
+            for c, p in zip(cores, prev_cores):
+                b = _cpu_pct(c, p)
+                self._last_cores.append(None if b is None else round(100.0 - b["idle"] - b.get("iowait", 0), 1))
+        return _cpu_pct(total, prev)
 
     def mem(self) -> dict:
         info = {}
@@ -266,7 +381,8 @@ class Metrics:
         total, avail = info.get("MemTotal", 0), info.get("MemAvailable", info.get("MemFree", 0))
         st, sf = info.get("SwapTotal", 0), info.get("SwapFree", 0)
         return {"mem_total": total, "mem_available": avail, "mem_used": total - avail, "mem_percent": round(100 * (total - avail) / total, 2) if total else None,
-                "swap_percent": round(100 * (st - sf) / st, 2) if st else 0.0}
+                "swap_percent": round(100 * (st - sf) / st, 2) if st else 0.0, "swap_total": st, "swap_used": st - sf,
+                "mem_cached": info.get("Cached", 0) + info.get("SReclaimable", 0), "mem_buffers": info.get("Buffers", 0)}
 
     def disks(self) -> list[dict]:
         out, seen = [], set()
@@ -283,12 +399,43 @@ class Metrics:
             total = st.f_blocks * st.f_frsize
             used = total - st.f_bfree * st.f_frsize
             avail_total = used + st.f_bavail * st.f_frsize
+            inodes = round(100 * (st.f_files - st.f_ffree) / st.f_files, 2) if st.f_files else None
             if total:
-                out.append({"mount": mnt, "fstype": fstype, "total": total, "used": used, "percent": round(100 * used / avail_total, 2) if avail_total else 0})
+                out.append({"mount": mnt, "device": dev[:64], "fstype": fstype, "total": total, "used": used,
+                            "percent": round(100 * used / avail_total, 2) if avail_total else 0, "inodes_percent": inodes})
         return out[:64]
 
+    def disk_io(self) -> list[dict]:
+        """Per physical disk read/write throughput, IOPS and busy % from /proc/diskstats."""
+        try:
+            physical = set(os.listdir("/sys/block"))
+        except OSError:
+            physical = set()
+        now, cur = time.monotonic(), {}
+        for ln in self._read("/proc/diskstats").splitlines():
+            f = ln.split()
+            if len(f) < 14:
+                continue
+            name = f[2]
+            if (physical and name not in physical) or name.startswith(("loop", "ram", "zram", "sr", "fd")):
+                continue
+            # reads completed, sectors read, writes completed, sectors written, ms doing io
+            cur[name] = (int(f[3]), int(f[5]), int(f[7]), int(f[9]), int(f[12]))
+        prev, self.prev_io = self.prev_io, (now, cur)
+        if prev is None or now <= prev[0]:
+            return []
+        dt, out = now - prev[0], []
+        for name, c in cur.items():
+            p = prev[1].get(name)
+            if not p or any(a < b for a, b in zip(c, p)):
+                continue
+            out.append({"name": name[:32], "read_bps": round((c[1] - p[1]) * 512 / dt, 1), "write_bps": round((c[3] - p[3]) * 512 / dt, 1),
+                        "read_iops": round((c[0] - p[0]) / dt, 2), "write_iops": round((c[2] - p[2]) / dt, 2),
+                        "util": round(min(100.0, (c[4] - p[4]) / (dt * 10)), 1)})
+        return out[:32]
+
     def net(self) -> tuple[list[dict], float | None, float | None]:
-        ifaces = []
+        ifaces, now = [], time.monotonic()
         for ln in self._read("/proc/net/dev").splitlines()[2:]:
             name, rest = ln.split(":", 1)
             name, f = name.strip(), rest.split()
@@ -298,8 +445,14 @@ class Metrics:
                 up = self._read(f"/sys/class/net/{name}/operstate").strip() in ("up", "unknown")
             except OSError:
                 up = True
-            ifaces.append({"name": name[:64], "up": up, "rx_bytes": int(f[0]), "tx_bytes": int(f[8])})
-        now = time.monotonic()
+            i = {"name": name[:64], "up": up, "rx_bytes": int(f[0]), "tx_bytes": int(f[8]), "rx_errors": int(f[2]), "tx_errors": int(f[10]),
+                 "rx_drops": int(f[3]), "tx_drops": int(f[11])}
+            p = self.prev_ifaces.get(name)
+            if p and now > p[0] and i["rx_bytes"] >= p[1] and i["tx_bytes"] >= p[2]:
+                i["rx_rate"] = round((i["rx_bytes"] - p[1]) / (now - p[0]), 1)
+                i["tx_rate"] = round((i["tx_bytes"] - p[2]) / (now - p[0]), 1)
+            self.prev_ifaces[name] = (now, i["rx_bytes"], i["tx_bytes"])
+            ifaces.append(i)
         rx = sum(i["rx_bytes"] for i in ifaces if i["name"] != "lo")
         tx = sum(i["tx_bytes"] for i in ifaces if i["name"] != "lo")
         prev, self.prev_net = self.prev_net, (now, rx, tx)
@@ -308,12 +461,83 @@ class Metrics:
         dt = now - prev[0]
         return ifaces[:64], round((rx - prev[1]) / dt, 1), round((tx - prev[2]) / dt, 1)
 
+    def tcp(self) -> dict:
+        states = {"01": "established", "06": "time_wait", "0A": "listen", "08": "close_wait", "02": "syn_sent", "03": "syn_recv"}
+        out = {v: 0 for v in states.values()}
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                for ln in self._read(path).splitlines()[1:]:
+                    st = ln.split()[3] if len(ln.split()) > 3 else ""
+                    if st in states:
+                        out[states[st]] += 1
+            except OSError:
+                continue
+        return out
+
+    def _user(self, uid: int) -> str:
+        if uid not in self._users:
+            try:
+                import pwd
+                self._users[uid] = pwd.getpwuid(uid).pw_name[:32]
+            except Exception:
+                self._users[uid] = str(uid)
+        return self._users[uid]
+
+    def processes(self, top: int = 15) -> tuple[int, list[dict]]:
+        """Process count and the busiest processes by CPU and memory. Command lines are redacted."""
+        now, cur, info = time.monotonic(), {}, {}
+        ncpu = os.cpu_count() or 1
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                stat = self._read(f"/proc/{pid}/stat")
+                comm = stat[stat.index("(") + 1: stat.rindex(")")]
+                f = stat[stat.rindex(")") + 2:].split()
+                ticks = int(f[11]) + int(f[12])
+                rss = int(f[21]) * PAGE
+                cur[pid] = ticks
+                info[pid] = (comm, rss, f[0])
+            except (OSError, ValueError, IndexError):
+                continue
+        prev, self.prev_procs = self.prev_procs, (now, cur)
+        if not self.processes_enabled:
+            return len(cur), []
+        rows = []
+        for pid, ticks in cur.items():
+            cpu = None
+            if prev and now > prev[0] and pid in prev[1]:
+                cpu = round(100.0 * (ticks - prev[1][pid]) / CLK_TCK / (now - prev[0]), 1)
+            rows.append((pid, cpu or 0.0, info[pid][1]))
+        pick = sorted(rows, key=lambda r: -r[1])[:top]
+        ids = {r[0] for r in pick}
+        pick += [r for r in sorted(rows, key=lambda r: -r[2]) if r[0] not in ids][: max(0, top // 2)]
+        out = []
+        for pid, cpu, rss in pick:
+            try:
+                args = self._read(f"/proc/{pid}/cmdline").split("\0")
+                uid = os.stat(f"/proc/{pid}").st_uid
+            except OSError:
+                args, uid = [], -1
+            out.append({"pid": int(pid), "name": info[pid][0][:64], "cmd": redact_cmdline([a for a in args if a]) or info[pid][0][:64],
+                        "user": self._user(uid) if uid >= 0 else "", "cpu": min(cpu, 100.0 * ncpu), "rss": rss, "state": info[pid][2]})
+        return len(cur), out
+
     def sample(self) -> dict:
         load = os.getloadavg()
         ifaces, rx, tx = self.net()
-        return {"ts": utcnow().isoformat(), "cpu_percent": self.cpu(), **self.mem(), "load1": round(load[0], 2), "load5": round(load[1], 2),
+        breakdown = self.cpu_breakdown()
+        cpu = None if breakdown is None else round(100.0 - breakdown.get("idle", 0) - breakdown.get("iowait", 0), 2)
+        try:
+            io = self.disk_io()
+        except OSError:
+            io = []
+        nprocs, procs = self.processes()
+        return {"ts": utcnow().isoformat(), "cpu_percent": max(0.0, min(100.0, cpu)) if cpu is not None else None, "cpu_breakdown": breakdown,
+                "cores": self._last_cores, **self.mem(), "load1": round(load[0], 2), "load5": round(load[1], 2),
                 "load15": round(load[2], 2), "uptime_seconds": int(float(self._read("/proc/uptime").split()[0])), "disks": self.disks(),
-                "interfaces": ifaces, "net_rx_rate": rx, "net_tx_rate": tx}
+                "interfaces": ifaces, "net_rx_rate": rx, "net_tx_rate": tx, "disk_io": io, "tcp": self.tcp(), "procs_total": nprocs,
+                "processes": procs}
 
 
 def host_info() -> dict:
@@ -336,7 +560,7 @@ def host_info() -> dict:
     except OSError:
         pass
     return {"hostname": socket.gethostname()[:255], "os_name": osr.get("NAME", platform.system()), "os_version": osr.get("VERSION_ID", ""),
-            "kernel": platform.release()[:120], "arch": platform.machine(), "agent_version": VERSION, "ip_addresses": ips}
+            "kernel": platform.release()[:120], "arch": platform.machine(), "agent_version": VERSION, "platform": "linux", "ip_addresses": ips}
 
 
 # ---------------------------------------------------------------- log collection
@@ -650,7 +874,7 @@ class Agent:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.api = Api(cfg["api_url"], cfg["credential"], cfg.get("ca_file"))
-        self.metrics = Metrics()
+        self.metrics = Metrics(processes=cfg.get("processes", True))
         self.docker = Docker(cfg.get("docker_socket", DOCKER_SOCK))
         self.docker_enabled = cfg.get("docker", True)
         self.queue: collections.deque = collections.deque(maxlen=METRIC_QUEUE_MAX)
@@ -660,6 +884,7 @@ class Agent:
         self.retention = 7
         self.collector = LogCollector(self.docker, cfg.get("state_dir", STATE_DIR)) if self.docker_enabled else None
         self.containers: list[dict] = []
+        self.cstats = ContainerStats(self.docker)
         self.docker_state = (False, None, "Docker monitoring disabled")
         self.services = Services(cfg.get("services", []))
         self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs", "svc")}
@@ -704,8 +929,9 @@ class Agent:
         if self.docker_enabled:
             self.docker_state = self.docker.available()
             self.containers = self.docker.containers() if self.docker_state[0] else []
+        stats = self.cstats.sample(self.containers) if self.docker_state[0] else []
         body = {"docker_available": self.docker_state[0], "docker_version": self.docker_state[1], "docker_error": self.docker_state[2],
-                "containers": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.containers]}
+                "containers": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.containers], "stats": stats}
         self.api.call("POST", "/api/v1/agent/containers/snapshot", body)
 
     def send_services(self) -> None:
@@ -720,8 +946,13 @@ class Agent:
 
     def run(self) -> None:
         log.info("agent started", extra={"version": VERSION, "api": self.cfg["api_url"]})
-        self.metrics.cpu()
+        self.metrics.cpu_breakdown()
         self.metrics.net()
+        try:
+            self.metrics.disk_io()
+            self.metrics.processes()
+        except OSError:
+            pass
         start = time.monotonic()
         while True:
             now = time.monotonic() - start
@@ -758,7 +989,7 @@ def cmd_enroll(args) -> None:
     except ApiError as e:
         sys.exit(f"Enrollment failed: {e.detail or e.status}")
     cfg = {"api_url": args.url.rstrip("/"), "server_id": r["server_id"], "credential": r["credential"], "interval_seconds": r["config"]["interval_seconds"],
-           "docker": not args.no_docker, "logs": not args.no_logs, "state_dir": STATE_DIR}
+           "docker": not args.no_docker, "logs": not args.no_logs, "processes": not args.no_processes, "state_dir": STATE_DIR}
     if args.ca_file:
         cfg["ca_file"] = args.ca_file
     os.makedirs(os.path.dirname(CONFIG_PATH), mode=0o750, exist_ok=True)
@@ -821,6 +1052,7 @@ def main(argv=None) -> None:
     e.add_argument("--ca-file")
     e.add_argument("--no-docker", action="store_true")
     e.add_argument("--no-logs", action="store_true")
+    e.add_argument("--no-processes", action="store_true", help="do not report top processes")
     sp.add_parser("run")
     sp.add_parser("status")
     a = sp.add_parser("service-add", help="add a local mysql/postgres/redis/nginx check")

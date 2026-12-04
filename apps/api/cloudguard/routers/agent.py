@@ -14,7 +14,7 @@ from .. import audit, billing, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import AgentCtx, agent_ctx
-from ..models import AgentCredential, Container, ContainerEvent, EnrollmentToken, Organization, Server, ServerHeartbeat, ServerMetric, ServiceInstance, ServiceSample
+from ..models import AgentCredential, Container, ContainerEvent, ContainerStat, ProcessSnapshot, EnrollmentToken, Organization, Server, ServerHeartbeat, ServerMetric, ServiceInstance, ServiceSample
 from ..schemas import AgentHost, ContainerSnapshotIn, EnrollIn, HeartbeatIn, MetricsBatchIn, ServicesIn
 from ..security import new_token, token_hash
 
@@ -44,6 +44,8 @@ def agent_config(db: Session, srv: Server) -> dict:
 def _apply_host(srv: Server, body: AgentHost) -> None:
     srv.hostname, srv.os_name, srv.os_version = body.hostname, body.os_name, body.os_version
     srv.kernel, srv.arch, srv.agent_version, srv.ip_addresses = body.kernel, body.arch, body.agent_version, body.ip_addresses
+    if body.platform:
+        srv.platform = body.platform
 
 
 @router.post("/enroll", status_code=201)
@@ -88,7 +90,7 @@ def ingest_metrics(body: MetricsBatchIn, request: Request, ctx: AgentCtx = Depen
     billing.require_usable(db, srv.organization_id)
     now = utcnow()
     oldest = now - timedelta(days=get_settings().metric_retention_days)
-    rows, rejected = [], 0
+    rows, rejected, procs = [], 0, []
     for m in body.samples:
         t = m.ts if m.ts.tzinfo else m.ts.replace(tzinfo=now.tzinfo)
         if t > now + timedelta(minutes=5) or t < oldest:
@@ -102,10 +104,17 @@ def ingest_metrics(body: MetricsBatchIn, request: Request, ctx: AgentCtx = Depen
                 uptime_seconds=m.uptime_seconds, disks=[d.model_dump() for d in m.disks], disk_percent_max=max((d.percent for d in m.disks), default=None),
                 interfaces=ifaces, net_rx_bytes=sum(i["rx_bytes"] for i in ifaces if i["name"] != "lo"),
                 net_tx_bytes=sum(i["tx_bytes"] for i in ifaces if i["name"] != "lo"), net_rx_rate=m.net_rx_rate, net_tx_rate=m.net_tx_rate,
+                cpu_breakdown=m.cpu_breakdown, cores=m.cores, swap_total=m.swap_total, swap_used=m.swap_used, mem_cached=m.mem_cached,
+                mem_buffers=m.mem_buffers, disk_io=[d.model_dump() for d in m.disk_io] or None, tcp=m.tcp, procs_total=m.procs_total,
             )
         )
+        if m.processes:
+            procs.append((t, m.procs_total, [p.model_dump() for p in m.processes]))
     if rows:
         db.execute(insert(ServerMetric).values(rows).on_conflict_do_nothing(index_elements=["server_id", "ts"]))
+        if procs:  # keep the newest process list per batch; history is thinned to one per minute by the agent cadence
+            t, total, plist = max(procs, key=lambda x: x[0])
+            db.add(ProcessSnapshot(organization_id=srv.organization_id, server_id=srv.id, ts=t, total=total, processes=plist))
         latest = max(r["ts"] for r in rows)
         if srv.last_metrics_at is None or latest > srv.last_metrics_at:
             srv.last_metrics_at = latest
@@ -152,6 +161,16 @@ def container_snapshot(body: ContainerSnapshotIn, request: Request, ctx: AgentCt
             c.removed_at, c.state = now, "removed"
             events.append((c, "removed", {}))
     db.flush()
+    by_docker = {c.docker_id: c for c in db.scalars(select(Container).where(Container.server_id == srv.id))}
+    stat_rows = []
+    for st in body.stats:
+        c = by_docker.get(st.docker_id)
+        if c is None:
+            continue
+        t = min(st.ts, now) if st.ts else now
+        stat_rows.append(dict(organization_id=srv.organization_id, server_id=srv.id, container_id=c.id, ts=t, **st.model_dump(exclude={"docker_id", "ts"})))
+    if stat_rows:
+        db.execute(insert(ContainerStat).values(stat_rows))
     for c, ev, data in events:
         db.add(ContainerEvent(organization_id=srv.organization_id, server_id=srv.id, container_id=c.id, ts=now, event=ev, data=data))
     db.commit()

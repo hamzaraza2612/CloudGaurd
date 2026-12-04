@@ -88,6 +88,7 @@ class AgentHost(BaseModel):
     kernel: str | None = Field(default=None, max_length=120)
     arch: str | None = Field(default=None, max_length=32)
     agent_version: str = Field(max_length=32)
+    platform: Literal["linux", "windows", "kubernetes"] | None = None
     ip_addresses: list[str] = Field(default_factory=list, max_length=32)
 
     @field_validator("ip_addresses")
@@ -114,6 +115,8 @@ class DiskIn(BaseModel):
     total: int = Field(ge=0)
     used: int = Field(ge=0)
     percent: float = Field(ge=0, le=100)
+    device: str | None = Field(default=None, max_length=64)
+    inodes_percent: float | None = Field(default=None, ge=0, le=100)
 
 
 class IfaceIn(BaseModel):
@@ -122,6 +125,33 @@ class IfaceIn(BaseModel):
     up: bool
     rx_bytes: int = Field(ge=0)
     tx_bytes: int = Field(ge=0)
+    rx_rate: float | None = Field(default=None, ge=0)
+    tx_rate: float | None = Field(default=None, ge=0)
+    rx_errors: int | None = Field(default=None, ge=0)
+    tx_errors: int | None = Field(default=None, ge=0)
+    rx_drops: int | None = Field(default=None, ge=0)
+    tx_drops: int | None = Field(default=None, ge=0)
+
+
+class DiskIoIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str = Field(max_length=64)
+    read_bps: float = Field(ge=0)
+    write_bps: float = Field(ge=0)
+    read_iops: float | None = Field(default=None, ge=0)
+    write_iops: float | None = Field(default=None, ge=0)
+    util: float | None = Field(default=None, ge=0, le=100)
+
+
+class ProcessIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    pid: int = Field(ge=0)
+    name: str = Field(max_length=128)
+    cmd: str | None = Field(default=None, max_length=300)
+    user: str | None = Field(default=None, max_length=64)
+    cpu: float | None = Field(default=None, ge=0)
+    rss: int | None = Field(default=None, ge=0)
+    state: str | None = Field(default=None, max_length=16)
 
 
 class MetricIn(BaseModel):
@@ -141,6 +171,16 @@ class MetricIn(BaseModel):
     interfaces: list[IfaceIn] = Field(default_factory=list, max_length=64)
     net_rx_rate: float | None = Field(default=None, ge=0)
     net_tx_rate: float | None = Field(default=None, ge=0)
+    cpu_breakdown: dict[str, float] | None = Field(default=None, max_length=12)
+    cores: list[float | None] | None = Field(default=None, max_length=1024)
+    swap_total: int | None = Field(default=None, ge=0)
+    swap_used: int | None = Field(default=None, ge=0)
+    mem_cached: int | None = Field(default=None, ge=0)
+    mem_buffers: int | None = Field(default=None, ge=0)
+    disk_io: list[DiskIoIn] = Field(default_factory=list, max_length=64)
+    tcp: dict[str, int] | None = Field(default=None, max_length=16)
+    procs_total: int | None = Field(default=None, ge=0)
+    processes: list[ProcessIn] = Field(default_factory=list, max_length=60)
 
 
 class MetricsBatchIn(Strict):
@@ -188,6 +228,21 @@ class ContainerSnapshotIn(Strict):
     docker_version: str | None = Field(default=None, max_length=64)
     docker_error: str | None = Field(default=None, max_length=500)
     containers: list[ContainerIn] = Field(default_factory=list, max_length=1000)
+    stats: list["ContainerStatIn"] = Field(default_factory=list, max_length=1000)
+
+
+class ContainerStatIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    docker_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
+    ts: datetime | None = None
+    cpu_percent: float | None = Field(default=None, ge=0)
+    mem_used: int | None = Field(default=None, ge=0)
+    mem_limit: int | None = Field(default=None, ge=0)
+    net_rx_rate: float | None = Field(default=None, ge=0)
+    net_tx_rate: float | None = Field(default=None, ge=0)
+    blk_read_rate: float | None = Field(default=None, ge=0)
+    blk_write_rate: float | None = Field(default=None, ge=0)
+    pids: int | None = Field(default=None, ge=0)
 
 
 class UploadSessionIn(Strict):
@@ -236,3 +291,6 @@ class AlertRulePatch(Strict):
 
 class CheckoutIn(Strict):
     plan_code: str = Field(max_length=32)
+
+
+ContainerSnapshotIn.model_rebuild()

@@ -143,6 +143,7 @@ class Server(Base):
     log_collection_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     collect_interval: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
     agent_info: Mapped[dict | None] = mapped_column(JSONB)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False, default="linux", server_default="linux")  # linux|windows|kubernetes
     created_at: Mapped[datetime] = created()
     deleted_at: Mapped[datetime | None] = ts()
 
@@ -206,6 +207,47 @@ class ServerMetric(Base):
     net_rx_rate: Mapped[float | None] = mapped_column(Float)
     net_tx_rate: Mapped[float | None] = mapped_column(Float)
     interfaces: Mapped[list | None] = mapped_column(JSONB)
+    # agent 0.3+
+    cpu_breakdown: Mapped[dict | None] = mapped_column(JSONB)  # user/system/iowait/steal/... percent
+    cores: Mapped[list | None] = mapped_column(JSONB)  # busy percent per core
+    swap_total: Mapped[int | None] = mapped_column(BigInteger)
+    swap_used: Mapped[int | None] = mapped_column(BigInteger)
+    mem_cached: Mapped[int | None] = mapped_column(BigInteger)
+    mem_buffers: Mapped[int | None] = mapped_column(BigInteger)
+    disk_io: Mapped[list | None] = mapped_column(JSONB)  # per disk read/write bytes/s, iops, util
+    tcp: Mapped[dict | None] = mapped_column(JSONB)  # connection counts by state
+    procs_total: Mapped[int | None] = mapped_column(Integer)
+
+
+class ProcessSnapshot(Base):
+    """Busiest processes on a host (command lines redacted by the agent)."""
+
+    __tablename__ = "process_snapshots"
+    __table_args__ = (Index("ix_process_snapshots_server_ts", "server_id", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False)
+    ts: Mapped[datetime] = ts(False)
+    total: Mapped[int | None] = mapped_column(Integer)
+    processes: Mapped[list] = mapped_column(JSONB, nullable=False)
+
+
+class ContainerStat(Base):
+    __tablename__ = "container_stats"
+    __table_args__ = (Index("ix_container_stats_container_ts", "container_id", "ts"), Index("ix_container_stats_server_ts", "server_id", "ts"))
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False)
+    container_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("containers.id", ondelete="CASCADE"), nullable=False)
+    ts: Mapped[datetime] = ts(False)
+    cpu_percent: Mapped[float | None] = mapped_column(Float)
+    mem_used: Mapped[int | None] = mapped_column(BigInteger)
+    mem_limit: Mapped[int | None] = mapped_column(BigInteger)
+    net_rx_rate: Mapped[float | None] = mapped_column(Float)
+    net_tx_rate: Mapped[float | None] = mapped_column(Float)
+    blk_read_rate: Mapped[float | None] = mapped_column(Float)
+    blk_write_rate: Mapped[float | None] = mapped_column(Float)
+    pids: Mapped[int | None] = mapped_column(Integer)
 
 
 class Container(Base):
@@ -227,6 +269,8 @@ class Container(Base):
     log_driver: Mapped[str | None] = mapped_column(String(64))
     log_supported: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     labels: Mapped[dict | None] = mapped_column(JSONB)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="docker", server_default="docker")  # docker|pod|logsource
+    namespace: Mapped[str | None] = mapped_column(String(120))  # kubernetes namespace
     first_seen_at: Mapped[datetime] = created()
     last_seen_at: Mapped[datetime] = ts(False, default=utcnow)
     removed_at: Mapped[datetime | None] = ts()
@@ -305,6 +349,7 @@ class AlertRule(Base):
     metric: Mapped[str] = mapped_column(String(32), nullable=False)
     service: Mapped[str | None] = mapped_column(String(120))  # APM rules: limit to one service
     threshold: Mapped[float | None] = mapped_column(Float)
+    params: Mapped[dict | None] = mapped_column(JSONB)  # anomaly: {"base_metric", "sensitivity"}; slo: {"slo_id"}
     duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
     severity: Mapped[str] = mapped_column(String(16), nullable=False, default="warning")  # info|warning|critical
     server_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"))
@@ -467,7 +512,8 @@ class Monitor(Base):
     id: Mapped[uuid.UUID] = uid()
     organization_id: Mapped[uuid.UUID] = org_fk()
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    kind: Mapped[str] = mapped_column(String(8), nullable=False, default="http")  # http|tcp
+    kind: Mapped[str] = mapped_column(String(12), nullable=False, default="http")  # http|tcp|multistep
+    steps: Mapped[list | None] = mapped_column(JSONB)  # multistep: [{name, method, url, headers, body, expect_status, expect_text, extract}]
     target: Mapped[str] = mapped_column(String(2000), nullable=False)  # URL, or host:port for tcp
     method: Mapped[str] = mapped_column(String(8), nullable=False, default="GET")
     expected_status: Mapped[str] = mapped_column(String(32), nullable=False, default="200-399")
@@ -580,15 +626,19 @@ class LogLine(Base):
         Index("ix_log_lines_org_ts", "organization_id", "ts"),
         Index("ix_log_lines_container_ts", "container_id", "ts"),
         Index("ix_log_lines_message_trgm", "message", postgresql_using="gin", postgresql_ops={"message": "gin_trgm_ops"}),
+        Index("ix_log_lines_org_trace", "organization_id", "trace_id", postgresql_where=text("trace_id IS NOT NULL")),
     )
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
-    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False)
-    container_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("containers.id", ondelete="CASCADE"), nullable=False)
+    server_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"))
+    container_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("containers.id", ondelete="CASCADE"))
     ts: Mapped[datetime] = ts(False)
     stream: Mapped[str] = mapped_column(String(8), nullable=False)
     level: Mapped[str | None] = mapped_column(String(8))  # error|warn|info|debug
     message: Mapped[str] = mapped_column(Text, nullable=False)
+    trace_id: Mapped[str | None] = mapped_column(String(32))  # for logs in context
+    span_id: Mapped[str | None] = mapped_column(String(16))
+    service: Mapped[str | None] = mapped_column(String(120))  # app logs sent over OTLP
 
 
 class IncidentAnalysis(Base):
@@ -612,6 +662,8 @@ class IngestKey(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     prefix: Mapped[str] = mapped_column(String(16), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="server", server_default="server")  # server|browser
+    allowed_origins: Mapped[list | None] = mapped_column(JSONB)  # browser keys: page origins allowed to send RUM
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     last_used_at: Mapped[datetime | None] = ts()
     revoked_at: Mapped[datetime | None] = ts()
@@ -645,6 +697,10 @@ class Span(Base):
     db_statement: Mapped[str | None] = mapped_column(String(2000))
     attributes: Mapped[dict | None] = mapped_column(JSONB)
     events: Mapped[list | None] = mapped_column(JSONB)
+    peer: Mapped[str | None] = mapped_column(String(255))  # called service / host / database for client spans
+    category: Mapped[str | None] = mapped_column(String(16))  # web|db|cache|external|messaging|internal
+    service_version: Mapped[str | None] = mapped_column(String(64))
+    host_name: Mapped[str | None] = mapped_column(String(255))
 
 
 class ErrorGroup(Base):
@@ -664,3 +720,97 @@ class ErrorGroup(Base):
     last_trace_id: Mapped[str | None] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="open")  # open|resolved|ignored
     resolved_at: Mapped[datetime | None] = ts()
+
+
+# ---------------------------------------------------------------- 0.3: APM settings, deployments, app metrics, dashboards, SLOs, RUM
+
+
+class ApmService(Base):
+    __tablename__ = "apm_services"
+    __table_args__ = (UniqueConstraint("organization_id", "name"),)
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    apdex_t_ms: Mapped[float] = mapped_column(Float, nullable=False, default=500.0)
+    language: Mapped[str | None] = mapped_column(String(32))
+    sdk: Mapped[str | None] = mapped_column(String(64))
+    version: Mapped[str | None] = mapped_column(String(64))
+    environment: Mapped[str | None] = mapped_column(String(64))
+    first_seen_at: Mapped[datetime] = created()
+    last_seen_at: Mapped[datetime] = ts(False, default=utcnow)
+
+
+class Deployment(Base):
+    __tablename__ = "deployments"
+    __table_args__ = (Index("ix_deployments_org_service_ts", "organization_id", "service", "ts"),)
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    service: Mapped[str] = mapped_column(String(120), nullable=False)
+    version: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(500))
+    revision: Mapped[str | None] = mapped_column(String(64))
+    deployed_by: Mapped[str | None] = mapped_column(String(120))
+    source: Mapped[str] = mapped_column(String(8), nullable=False, default="api")  # api|auto
+    ts: Mapped[datetime] = ts(False, default=utcnow)
+
+
+class AppMetricPoint(Base):
+    """Application metrics received over OTLP (gauges, sums, histogram summaries)."""
+
+    __tablename__ = "app_metric_points"
+    __table_args__ = (Index("ix_app_metric_points_org_name_ts", "organization_id", "name", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    service: Mapped[str] = mapped_column(String(120), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    unit: Mapped[str | None] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(12), nullable=False)  # gauge|sum|histogram
+    ts: Mapped[datetime] = ts(False)
+    value: Mapped[float] = mapped_column(Float, nullable=False)
+    attributes: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class Dashboard(Base):
+    __tablename__ = "dashboards"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(500))
+    widgets: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)  # [{id, title, query, viz, w, h}]
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = created()
+    updated_at: Mapped[datetime] = ts(False, default=utcnow)
+
+
+class Slo(Base):
+    __tablename__ = "slos"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # apm_availability|apm_latency|monitor_uptime
+    service: Mapped[str | None] = mapped_column(String(120))
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("monitors.id", ondelete="CASCADE"))
+    latency_ms: Mapped[float | None] = mapped_column(Float)
+    target: Mapped[float] = mapped_column(Float, nullable=False)  # percent, e.g. 99.9
+    window_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    created_at: Mapped[datetime] = created()
+
+
+class RumEvent(Base):
+    """Browser real-user monitoring: page views, Core Web Vitals and JavaScript errors."""
+
+    __tablename__ = "rum_events"
+    __table_args__ = (Index("ix_rum_events_org_app_ts", "organization_id", "app", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    app: Mapped[str] = mapped_column(String(120), nullable=False)
+    ts: Mapped[datetime] = ts(False)
+    kind: Mapped[str] = mapped_column(String(12), nullable=False)  # pageview|vital|error|resource
+    page: Mapped[str] = mapped_column(String(500), nullable=False)
+    name: Mapped[str | None] = mapped_column(String(64))  # LCP|INP|CLS|FCP|TTFB|load, or the error type
+    value: Mapped[float | None] = mapped_column(Float)
+    message: Mapped[str | None] = mapped_column(String(1000))
+    session: Mapped[str | None] = mapped_column(String(64))
+    browser: Mapped[str | None] = mapped_column(String(32))
+    device: Mapped[str | None] = mapped_column(String(16))  # desktop|mobile|tablet
+    trace_id: Mapped[str | None] = mapped_column(String(32))

@@ -110,3 +110,36 @@ def test_server_limit_enforced(db):
     finally:
         db.execute(update(Plan).where(Plan.code == "trial").values(max_servers=5))
         db.commit()
+
+
+def test_agent_v03_deep_metrics_processes_and_container_stats(owner):
+    sid, cred = enroll(owner)
+    a = new_client()
+    now = datetime.now(UTC)
+    s = {**_sample(now), "cpu_breakdown": {"user": 6.0, "system": 3.0, "iowait": 1.0, "steal": 0.0, "idle": 90.0},
+         "cores": [12.0, 8.0], "swap_total": 1000, "swap_used": 100, "mem_cached": 300, "mem_buffers": 20,
+         "disk_io": [{"name": "sda", "read_bps": 1000.0, "write_bps": 2000.0, "util": 12.5}], "tcp": {"established": 7, "listen": 3}, "procs_total": 120,
+         "processes": [{"pid": 1, "name": "nginx", "cmd": "nginx -g daemon off;", "user": "root", "cpu": 4.5, "rss": 1024}]}
+    s["disks"][0]["inodes_percent"] = 3.0
+    s["interfaces"][0].update(rx_rate=10.0, tx_rate=5.0, rx_errors=0)
+    assert a.post("/api/v1/agent/metrics", headers=agent_headers(cred), json={"samples": [s]}).json()["accepted"] == 1
+    p = owner.get(f"/api/v1/servers/{sid}/metrics?range=1h").json()["points"][-1]
+    assert p["cpu_user"] == 6.0 and p["disk_write_bps"] == 2000.0 and p["disk_util"] == 12.5 and p["tcp_established"] == 7.0
+    latest = owner.get(f"/api/v1/servers/{sid}").json()["latest"]
+    assert latest["cores"] == [12.0, 8.0] and latest["procs_total"] == 120
+    procs = owner.get(f"/api/v1/servers/{sid}/processes").json()
+    assert procs["total"] == 120 and procs["items"][0]["name"] == "nginx"
+    # container stats map to known containers only
+    c1 = {"docker_id": "a" * 64, "name": "/web", "image": "nginx", "state": "running", "log_driver": "json-file"}
+    r = a.post("/api/v1/agent/containers/snapshot", headers=agent_headers(cred), json={"docker_available": True, "containers": [c1], "stats": [
+        {"docker_id": "a" * 64, "cpu_percent": 33.0, "mem_used": 500, "mem_limit": 1000, "pids": 4},
+        {"docker_id": "f" * 64, "cpu_percent": 1.0}]})
+    assert r.status_code < 300
+    st = owner.get(f"/api/v1/servers/{sid}/container-stats").json()["items"]
+    assert len(st) == 1 and st[0]["name"] == "web" and st[0]["cpu_percent"] == 33.0
+    series = owner.get(f"/api/v1/containers/{st[0]['container_id']}/stats?range=1h").json()["points"]
+    assert series and series[-1]["cpu_percent"] == 33.0
+    # windows platform recorded from heartbeat host info
+    hb = a.post("/api/v1/agent/heartbeat", headers=agent_headers(cred), json={"hostname": "win", "agent_version": "0.3.0", "platform": "windows"})
+    assert hb.status_code < 300
+    assert owner.get(f"/api/v1/servers/{sid}").json()["platform"] == "windows"
