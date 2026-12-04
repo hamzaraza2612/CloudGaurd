@@ -52,7 +52,11 @@ chmod 0755 /opt/cloudguard-agent/cloudguard_agent.py
 curl -fsSL "${CURL_CA[@]}" "$URL/api/v1/agent/cloudguard-agent.service" -o /etc/systemd/system/$SVC.service
 
 ARGS=(enroll --url "$URL" --token "$TOKEN")
-[ -n "$CA" ] && ARGS+=(--ca-file "$CA")
+if [ -n "$CA" ]; then
+  # keep a copy the sandboxed service can always read (ProtectHome hides /root and /home)
+  install -m 0644 "$CA" /etc/cloudguard/ca.pem
+  ARGS+=(--ca-file /etc/cloudguard/ca.pem)
+fi
 [ "$NODOCKER" -eq 1 ] && ARGS+=(--no-docker)
 [ "$NOLOGS" -eq 1 ] && ARGS+=(--no-logs)
 if [ -f /etc/cloudguard/agent.json ]; then
