@@ -90,6 +90,19 @@ services:
     healthcheck: { test: ["CMD-SHELL", "celery -A cloudguard.worker inspect ping -d celery@$$HOSTNAME -t 5 | grep -q pong"], interval: 60s, timeout: 15s, retries: 3 }
     logging: *logging
 
+  otlp-grpc:
+    # OTLP/gRPC receiver (traces, metrics, logs); nginx terminates TLS on port 4317
+    image: cloudguard-api:latest
+    pull_policy: never  # built by the migrate service
+    restart: unless-stopped
+    command: ["python", "-m", "cloudguard.otlp_grpc"]
+    environment: *api-env
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    networks: [internal, edge]
+    logging: *logging
+
   scheduler:
     image: cloudguard-api:latest
     pull_policy: never  # built by the migrate service
@@ -116,13 +129,13 @@ services:
     image: nginx:1.27-alpine
     restart: unless-stopped
     # Host ports are configurable when 80/443 are already used on the server (set CG_HTTP_PORT / CG_HTTPS_PORT in .env)
-    ports: ["${CG_HTTP_PORT:-80}:80", "${CG_HTTPS_PORT:-443}:443"]
+    ports: ["${CG_HTTP_PORT:-80}:80", "${CG_HTTPS_PORT:-443}:443", "${CG_OTLP_GRPC_PORT:-4317}:4317"]
     environment: { CG_DOMAIN: "${CG_DOMAIN:?set CG_DOMAIN}", CG_HTTPS_PORT: "${CG_HTTPS_PORT:-443}" }
     volumes:
       - ./infra/nginx/cloudguard.conf.template:/etc/nginx/templates/default.conf.template:ro
       - ./infra/nginx/certs:/etc/nginx/certs:ro
       - certbot-www:/var/www/certbot
-    depends_on: [web, api]
+    depends_on: [web, api, otlp-grpc]
     networks: [edge]
     healthcheck: { test: ["CMD", "wget", "-qO-", "--no-check-certificate", "https://127.0.0.1/api/v1/health"], interval: 30s, timeout: 5s, retries: 3 }
     logging: *logging

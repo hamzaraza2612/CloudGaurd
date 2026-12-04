@@ -160,3 +160,100 @@ def test_apm_alerts(db):
     assert al and "checkout" in al[0]["title"]
     ex = c.get(f"/api/v1/alerts/{al[0]['id']}/explain").json()
     assert ex["likely_causes"][0]["id"] == "app_errors"
+
+
+def _res_payload(spans, service, version, lang):
+    return {"resourceSpans": [{"resource": {"attributes": [_kv("service.name", service), _kv("service.version", version), _kv("host.name", f"{service}-1"),
+                                                           _kv("telemetry.sdk.language", lang), _kv("telemetry.sdk.name", "opentelemetry")]},
+                               "scopeSpans": [{"scope": {"name": "t"}, "spans": spans}]}]}
+
+
+def test_apm_v03_multi_language_apdex_layers_map_deployments_metrics_logs(owner):
+    key = _key(owner)
+    a = new_client()
+    h = {"authorization": f"Bearer {key}", "content-type": "application/json"}
+    t0 = time.time_ns() - 60_000_000_000
+    # a .NET frontend calls a Go backend, which queries Postgres and Redis and calls an external payment API
+    fe = [_span(_tid(1), _sid(1), name="GET /checkout", ms=400, start=t0, **{"http.route": "/checkout"}),
+          _span(_tid(1), _sid(2), parent=_sid(1), name="HTTP POST", kind=3, ms=300, start=t0 + 10_000_000, **{"server.address": "backend", "http.request.method": "POST"})]
+    be = [_span(_tid(1), _sid(3), parent=_sid(2), name="POST /pay", ms=280, start=t0 + 12_000_000, **{"http.route": "/pay"}),
+          _span(_tid(1), _sid(4), parent=_sid(3), name="SELECT", kind=3, ms=40, start=t0 + 15_000_000, **{"db.system": "postgresql", "db.namespace": "shop",
+                                                                                                          "db.query.text": "SELECT 1"}),
+          _span(_tid(1), _sid(5), parent=_sid(3), name="GET", kind=3, ms=5, start=t0 + 60_000_000, **{"db.system": "redis"}),
+          _span(_tid(1), _sid(6), parent=_sid(3), name="POST", kind=3, ms=150, start=t0 + 70_000_000, **{"url.full": "https://api.stripe.com/v1/charges",
+                                                                                                         "http.request.method": "POST"})]
+    for spans, svc, ver, lang in ((fe, "frontend", "1.0.0", "dotnet"), (be, "backend", "2.0.0", "go")):
+        assert a.post("/v1/traces", headers=h, content=json.dumps(_res_payload(spans, svc, ver, lang))).status_code == 200
+    items = {i["service"]: i for i in owner.get("/api/v1/apm/services?minutes=60").json()["items"]}
+    assert items["frontend"]["language"] == "dotnet" and items["backend"]["language"] == "go"
+    assert items["frontend"]["apdex"] == 1.0  # 400ms <= T=500
+    owner.patch("/api/v1/apm/services/frontend/settings", json={"apdex_t_ms": 100})
+    assert owner.get("/api/v1/apm/services?minutes=60").json()["items"][1]["apdex"] == 0.5  # 400ms is tolerating at T=100
+    d = owner.get("/api/v1/apm/services/backend?minutes=60").json()
+    assert d["summary"]["apdex"] == 1.0 and d["version"] == "2.0.0"
+    layers = d["breakdown"][-1]
+    assert layers["db"] == 40 and layers["cache"] == 5 and layers["external"] == 150 and layers["app"] == 85
+    peers = {(e["category"], e["peer"]) for e in d["externals"]}
+    assert ("external", "api.stripe.com") in peers and ("db", "postgresql:shop") in peers and ("cache", "redis") in peers
+    m = owner.get("/api/v1/apm/map?minutes=60").json()
+    pairs = {(e["source"], e["target"], e["type"]) for e in m["edges"]}
+    assert ("frontend", "backend", "service") in pairs and ("backend", "api.stripe.com", "external") in pairs
+    assert ("frontend", "backend", "external") not in pairs  # drawn once, as a service edge
+    # new version in traces -> automatic deployment marker, once
+    be2 = [_span(_tid(2), _sid(7), name="POST /pay", ms=20, **{"http.route": "/pay"})]
+    for _ in range(2):
+        a.post("/v1/traces", headers=h, content=json.dumps(_res_payload(be2, "backend", "2.1.0", "go")))
+    deps = owner.get("/api/v1/apm/deployments?service=backend").json()["items"]
+    assert [(x["version"], x["source"]) for x in deps] == [("2.1.0", "auto")]
+    r = a.post("/v1/deployments", headers=h, content=json.dumps({"service": "frontend", "version": "1.1.0", "revision": "abc123", "deployed_by": "ci"}))
+    assert r.status_code == 201 and r.json()["source"] == "api"
+    assert a.post("/v1/deployments", headers={"content-type": "application/json"}, content="{}").status_code in (401, 422)
+    # OTLP metrics and logs (logs in context)
+    now = time.time_ns()
+    metrics = {"resourceMetrics": [{"resource": {"attributes": [_kv("service.name", "backend")]}, "scopeMetrics": [{"metrics": [
+        {"name": "queue.depth", "unit": "1", "gauge": {"dataPoints": [{"timeUnixNano": str(now), "asInt": "7"}]}},
+        {"name": "http.server.request.duration", "unit": "s", "histogram": {"dataPoints": [{"timeUnixNano": str(now), "count": "4", "sum": 2.0}]}}]}]}]}
+    r = a.post("/v1/metrics", headers=h, content=json.dumps(metrics))
+    assert r.status_code == 200, r.text
+    names = {i["name"]: i for i in owner.get("/api/v1/apm/metrics?service=backend").json()["items"]}
+    assert names["queue.depth"]["kind"] == "gauge" and names["http.server.request.duration"]["kind"] == "histogram"
+    pts = owner.get("/api/v1/apm/metrics?service=backend&name=http.server.request.duration").json()["points"]
+    assert pts[-1]["value"] == 0.5
+    logs = {"resourceLogs": [{"resource": {"attributes": [_kv("service.name", "backend")]}, "scopeLogs": [{"logRecords": [
+        {"timeUnixNano": str(t0 + 20_000_000), "severityNumber": 17, "severityText": "ERROR", "body": {"stringValue": "card declined"},
+         "traceId": _tid(1), "spanId": _sid(3)}]}]}]}
+    assert a.post("/v1/logs", headers=h, content=json.dumps(logs)).status_code == 200
+    tr = owner.get(f"/api/v1/apm/traces/{_tid(1)}").json()
+    assert tr["logs"] and tr["logs"][0]["message"] == "card declined" and tr["logs"][0]["level"] == "error"
+    assert len(tr["services"]) == 2
+    found = owner.get("/api/v1/logs/search?q=card&service=backend").json()["items"]
+    assert found and found[0]["trace_id"] == _tid(1) and found[0]["server"] is None
+
+
+def test_otlp_grpc_receiver(owner):
+    import grpc
+    from opentelemetry.proto.collector.trace.v1 import trace_service_pb2_grpc
+
+    from cloudguard.otlp_grpc import build_server
+
+    key = _key(owner)
+    server, port = build_server("127.0.0.1:0")
+    server.start()
+    try:
+        from google.protobuf import json_format
+
+        from cloudguard.apm import _hexfix
+
+        req = ExportTraceServiceRequest()
+        json_format.ParseDict(_hexfix(_payload([_span(_tid(77), _sid(77), name="GET /grpc", **{"http.route": "/grpc"})], service="dotnet-api")), req)
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as ch:
+            stub = trace_service_pb2_grpc.TraceServiceStub(ch)
+            stub.Export(req, metadata=[("authorization", f"Bearer {key}")], timeout=10)
+            try:
+                stub.Export(req, metadata=[("authorization", "Bearer cgk_wrong")], timeout=10)
+                raise AssertionError("expected UNAUTHENTICATED")
+            except grpc.RpcError as e:
+                assert e.code() == grpc.StatusCode.UNAUTHENTICATED
+    finally:
+        server.stop(0)
+    assert owner.get(f"/api/v1/apm/traces/{_tid(77)}").json()["services"] == ["dotnet-api"]

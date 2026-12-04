@@ -7,16 +7,19 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest, ExportLogsServiceResponse
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest, ExportMetricsServiceResponse
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest, ExportTraceServiceResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Text, cast, func, select, update
+from sqlalchemy import Float, Text, and_, case, cast, func, literal, select, update
+from sqlalchemy.orm import aliased
 from sqlalchemy.orm import Session
 
 from .. import apm, audit, ratelimit
 from ..config import get_settings
 from ..db import get_db, session_factory, utcnow
 from ..deps import OrgCtx, not_found, org_ctx, require
-from ..models import ErrorGroup, IngestKey, Span
+from ..models import ApmService, AppMetricPoint, Deployment, ErrorGroup, IngestKey, LogLine, Span
 from ..security import new_token, token_hash
 
 router = APIRouter(tags=["apm"])
@@ -31,6 +34,19 @@ class ErrorPatch(BaseModel):
     status: Literal["open", "resolved", "ignored"]
 
 
+class ServiceSettingsIn(BaseModel):
+    apdex_t_ms: float = Field(ge=10, le=60000)
+
+
+class DeploymentIn(BaseModel):
+    service: str = Field(min_length=1, max_length=120)
+    version: str = Field(min_length=1, max_length=64)
+    description: str | None = Field(default=None, max_length=500)
+    revision: str | None = Field(default=None, max_length=64)
+    deployed_by: str | None = Field(default=None, max_length=120)
+    ts: datetime | None = None
+
+
 def _key_out(k: IngestKey) -> dict:
     return {"id": str(k.id), "name": k.name, "prefix": k.prefix, "created_at": k.created_at, "last_used_at": k.last_used_at, "revoked": k.revoked_at is not None}
 
@@ -38,7 +54,9 @@ def _key_out(k: IngestKey) -> dict:
 @router.get("/api/v1/ingest-keys")
 def list_keys(ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
     keys = db.scalars(select(IngestKey).where(IngestKey.organization_id == ctx.org_id).order_by(IngestKey.created_at.desc())).all()
-    return {"items": [_key_out(k) for k in keys], "endpoint": get_settings().public_url.rstrip("/") + "/v1/traces"}
+    base = get_settings().public_url.rstrip("/")
+    host = base.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0] if "]" not in base else base.split("://", 1)[-1].split("]")[0] + "]"
+    return {"items": [_key_out(k) for k in keys], "endpoint": base + "/v1/traces", "base_url": base, "grpc_endpoint": f"https://{host}:4317"}
 
 
 @router.post("/api/v1/ingest-keys", status_code=201)
@@ -116,19 +134,24 @@ def _authenticate(raw: str) -> uuid.UUID:
         db.close()
 
 
-def _ingest(org_id, req) -> dict:
+def _ingest(org_id, req, fn=None) -> dict:
     db = session_factory()()
     try:
-        return apm.ingest(db, org_id, req)
+        return (fn or apm.ingest)(db, org_id, req)
     finally:
         db.close()
 
 
-@router.post("/v1/traces", include_in_schema=False)
-@router.post("/api/v1/otlp/v1/traces")
-async def otlp_traces(request: Request):
-    """OTLP/HTTP traces (protobuf or JSON, optional gzip). Auth: `Authorization: Bearer cgk_...` or `x-cloudguard-key`."""
+SIGNALS = {
+    "traces": (ExportTraceServiceRequest, ExportTraceServiceResponse, apm.ingest, "rejected_spans"),
+    "metrics": (ExportMetricsServiceRequest, ExportMetricsServiceResponse, apm.ingest_metrics, "rejected_data_points"),
+    "logs": (ExportLogsServiceRequest, ExportLogsServiceResponse, apm.ingest_logs, "rejected_log_records"),
+}
+
+
+async def _otlp(request: Request, signal: str):
     s = get_settings()
+    req_cls, resp_cls, fn, rejected_field = SIGNALS[signal]
     raw = _raw_key(request)
     org_id = await run_in_threadpool(_authenticate, raw)
     if not ratelimit.hit(f"otlp:{org_id}", s.rl_otlp_per_minute):
@@ -138,19 +161,93 @@ async def otlp_traces(request: Request):
         raise HTTPException(status_code=415, detail="Use application/x-protobuf or application/json")
     body = await _read_body(request, s.otlp_max_body_bytes)
     try:
-        req = apm.parse(body, ctype)
+        req = apm.parse(body, ctype, req_cls)
     except apm.BadPayload as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    result = await run_in_threadpool(_ingest, org_id, req)
-    resp = ExportTraceServiceResponse()
+    result = await run_in_threadpool(_ingest, org_id, req, fn)
+    resp = resp_cls()
     if result["rejected"]:
-        resp.partial_success.rejected_spans = result["rejected"]
-        resp.partial_success.error_message = "Some spans were outside the retention window, malformed, or over the per-request limit"
+        setattr(resp.partial_success, rejected_field, result["rejected"])
+        resp.partial_success.error_message = "Some items were outside the retention window, malformed, or over the per-request limit"
     if "json" in ctype:
         from google.protobuf import json_format
 
         return Response(json_format.MessageToJson(resp), media_type="application/json")
     return Response(resp.SerializeToString(), media_type="application/x-protobuf")
+
+
+@router.post("/v1/traces", include_in_schema=False)
+@router.post("/api/v1/otlp/v1/traces")
+async def otlp_traces(request: Request):
+    """OTLP/HTTP traces (protobuf or JSON, optional gzip). Auth: `Authorization: Bearer cgk_...` or `x-cloudguard-key`."""
+    return await _otlp(request, "traces")
+
+
+@router.post("/v1/metrics", include_in_schema=False)
+@router.post("/api/v1/otlp/v1/metrics")
+async def otlp_metrics(request: Request):
+    """OTLP/HTTP metrics: gauges and sums are stored as-is, histograms as the mean per export."""
+    return await _otlp(request, "metrics")
+
+
+@router.post("/v1/logs", include_in_schema=False)
+@router.post("/api/v1/otlp/v1/logs")
+async def otlp_logs(request: Request):
+    """OTLP/HTTP logs; records carrying trace_id appear in the trace view (logs in context)."""
+    return await _otlp(request, "logs")
+
+
+def _deploy_out(d: Deployment) -> dict:
+    return {"id": str(d.id), "service": d.service, "version": d.version, "description": d.description, "revision": d.revision,
+            "deployed_by": d.deployed_by, "source": d.source, "ts": d.ts}
+
+
+def _record_deployment(db: Session, org_id, body: DeploymentIn) -> Deployment:
+    now = utcnow()
+    t = body.ts if body.ts and body.ts.tzinfo else now
+    d = Deployment(organization_id=org_id, service=body.service.strip(), version=body.version.strip(), description=body.description, revision=body.revision,
+                   deployed_by=body.deployed_by, source="api", ts=min(t, now))
+    db.add(d)
+    svc = db.scalar(select(ApmService).where(ApmService.organization_id == org_id, ApmService.name == d.service))
+    if svc is not None:
+        svc.version = d.version  # so the next traces with this version do not add a second, automatic marker
+    db.commit()
+    return d
+
+
+@router.post("/v1/deployments", status_code=201, include_in_schema=False)
+@router.post("/api/v1/otlp/v1/deployments", status_code=201)
+async def ingest_deployment(body: DeploymentIn, request: Request):
+    """Deployment marker from CI/CD with the ingest key: `curl -H 'Authorization: Bearer cgk_...' -d '{"service":"api","version":"1.4.2"}'`."""
+    org_id = await run_in_threadpool(_authenticate, _raw_key(request))
+    if not ratelimit.hit(f"deploy:{org_id}", 60):
+        raise HTTPException(status_code=429, detail="Too many requests")
+
+    def go():
+        db = session_factory()()
+        try:
+            return _deploy_out(_record_deployment(db, org_id, body))
+        finally:
+            db.close()
+
+    return await run_in_threadpool(go)
+
+
+@router.post("/api/v1/apm/deployments", status_code=201)
+def create_deployment(body: DeploymentIn, request: Request, ctx: OrgCtx = Depends(require("operator")), db: Session = Depends(get_db)):
+    d = _record_deployment(db, ctx.org_id, body)
+    audit.record(db, "deployment.recorded", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="deployment", resource_id=d.id)
+    db.commit()
+    return _deploy_out(d)
+
+
+@router.get("/api/v1/apm/deployments")
+def list_deployments(service: str | None = None, minutes: int = 10080, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    start, _, _ = _window(minutes)
+    q = select(Deployment).where(Deployment.organization_id == ctx.org_id, Deployment.ts >= start)
+    if service:
+        q = q.where(Deployment.service == service)
+    return {"items": [_deploy_out(d) for d in db.scalars(q.order_by(Deployment.ts.desc()).limit(200))]}
 
 
 # ---------------------------------------------------------------- read API
@@ -173,6 +270,19 @@ def _stats_cols():
     )
 
 
+def _apdex_cols(t_ms):
+    """Apdex: satisfied <= T, tolerating <= 4T, errors and slower requests are frustrated."""
+    ok = Span.error.is_(False)
+    return (
+        func.count().filter(ok, Span.duration_ms <= t_ms).label("satisfied"),
+        func.count().filter(ok, Span.duration_ms > t_ms, Span.duration_ms <= 4 * t_ms).label("tolerating"),
+    )
+
+
+def _apdex(r) -> float | None:
+    return round((r.satisfied + r.tolerating / 2) / r.requests, 2) if r.requests else None
+
+
 def _stats(r, minutes) -> dict:
     return {"requests": r.requests, "errors": r.errors, "error_rate": round(100 * r.errors / r.requests, 2) if r.requests else 0.0,
             "throughput_rpm": round(r.requests / minutes, 2), "p50_ms": round(r.p50 or 0, 1), "p95_ms": round(r.p95 or 0, 1), "avg_ms": round(r.avg or 0, 1)}
@@ -181,13 +291,18 @@ def _stats(r, minutes) -> dict:
 @router.get("/api/v1/apm/services")
 def services(minutes: int = 60, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     start, end, _ = _window(minutes)
-    rows = db.execute(select(Span.service, *_stats_cols(), func.max(Span.start_ts).label("last_seen")).where(
-        Span.organization_id == ctx.org_id, Span.is_root.is_(True), Span.start_ts >= start).group_by(Span.service).order_by(Span.service)).all()
+    t = func.coalesce(ApmService.apdex_t_ms, literal(500.0, Float))
+    rows = db.execute(select(Span.service, *_stats_cols(), *_apdex_cols(t), func.max(Span.start_ts).label("last_seen"),
+                             func.max(ApmService.language).label("language"), func.max(ApmService.version).label("version"),
+                             func.max(ApmService.environment).label("environment"))
+                      .outerjoin(ApmService, and_(ApmService.organization_id == Span.organization_id, ApmService.name == Span.service))
+                      .where(Span.organization_id == ctx.org_id, Span.is_root.is_(True), Span.start_ts >= start).group_by(Span.service).order_by(Span.service)).all()
     open_errors = dict(db.execute(select(ErrorGroup.service, func.count()).where(ErrorGroup.organization_id == ctx.org_id, ErrorGroup.status == "open")
                                   .group_by(ErrorGroup.service)).all())
     has_any = db.scalar(select(Span.id).where(Span.organization_id == ctx.org_id).limit(1)) is not None
     return {"minutes": minutes, "has_data": has_any,
-            "items": [{"service": r.service, **_stats(r, minutes), "last_seen": r.last_seen, "open_errors": open_errors.get(r.service, 0)} for r in rows]}
+            "items": [{"service": r.service, **_stats(r, minutes), "apdex": _apdex(r), "last_seen": r.last_seen, "open_errors": open_errors.get(r.service, 0),
+                       "language": r.language, "version": r.version, "environment": r.environment} for r in rows]}
 
 
 @router.get("/api/v1/apm/services/{service}")
@@ -195,14 +310,37 @@ def service_detail(service: str, minutes: int = 60, ctx: OrgCtx = Depends(org_ct
     start, end, bucket = _window(minutes)
     base = (Span.organization_id == ctx.org_id, Span.service == service, Span.start_ts >= start)
     roots = (*base, Span.is_root.is_(True))
-    summary = db.execute(select(*_stats_cols()).where(*roots)).one()
+    reg = db.scalar(select(ApmService).where(ApmService.organization_id == ctx.org_id, ApmService.name == service))
+    t_ms = reg.apdex_t_ms if reg else 500.0
+    summary = db.execute(select(*_stats_cols(), *_apdex_cols(t_ms)).where(*roots)).one()
     if not summary.requests and db.scalar(select(Span.id).where(*base).limit(1)) is None:
         raise not_found("Service")
     endpoint = func.coalesce(func.nullif(func.concat_ws(" ", Span.http_method, Span.http_route), ""), Span.name)
     eps = db.execute(select(endpoint.label("endpoint"), *_stats_cols()).where(*roots).group_by(endpoint)
                      .order_by((func.count() * func.avg(Span.duration_ms)).desc()).limit(50)).all()
     b = func.date_bin(timedelta(seconds=bucket), Span.start_ts, datetime(2000, 1, 1, tzinfo=timezone.utc)).label("bucket")
-    series = db.execute(select(b, *_stats_cols()).where(*roots).group_by(b).order_by(b)).all()
+    series = db.execute(select(b, *_stats_cols(), *_apdex_cols(t_ms)).where(*roots).group_by(b).order_by(b)).all()
+    # time per request by layer: client/db time is measured directly, the rest of the entry span is application code
+    layer = db.execute(select(b, Span.category, func.sum(Span.duration_ms)).where(*base, Span.category.in_(("db", "cache", "external", "messaging")))
+                       .group_by(b, Span.category)).all()
+    root_time = {r.bucket: (r.requests, (r.avg or 0) * r.requests) for r in series}
+    layers: dict = {}
+    for bt, cat, total in layer:
+        layers.setdefault(bt, {})[cat] = total
+    breakdown = []
+    for bt, (n, total) in sorted(root_time.items()):
+        parts = layers.get(bt, {})
+        per = {k: round(v / n, 2) if n else 0 for k, v in parts.items()}
+        per["app"] = round(max(0.0, total - sum(parts.values())) / n, 2) if n else 0
+        breakdown.append({"t": bt, **{k: per.get(k, 0) for k in ("app", "db", "cache", "external", "messaging")}})
+    ext = db.execute(select(Span.category, Span.peer, func.count().label("calls"), func.avg(Span.duration_ms).label("avg"),
+                            func.percentile_cont(0.95).within_group(Span.duration_ms).label("p95"), func.count().filter(Span.error.is_(True)).label("errors"))
+                     .where(*base, Span.peer.is_not(None), Span.category.in_(("db", "cache", "external", "messaging")))
+                     .group_by(Span.category, Span.peer).order_by(func.sum(Span.duration_ms).desc()).limit(30)).all()
+    hosts = db.execute(select(Span.host_name, Span.service_version, func.count().label("n"), func.max(Span.start_ts).label("last"))
+                       .where(*roots, Span.host_name.is_not(None)).group_by(Span.host_name, Span.service_version).order_by(func.count().desc()).limit(50)).all()
+    deploys = db.scalars(select(Deployment).where(Deployment.organization_id == ctx.org_id, Deployment.service == service, Deployment.ts >= start)
+                         .order_by(Deployment.ts)).all()
     q = db.execute(select(Span.db_system, Span.db_statement, func.count().label("calls"), func.avg(Span.duration_ms).label("avg"),
                           func.percentile_cont(0.95).within_group(Span.duration_ms).label("p95"), func.max(Span.duration_ms).label("max"),
                           func.sum(Span.duration_ms).label("total"))
@@ -213,9 +351,16 @@ def service_detail(service: str, minutes: int = 60, ctx: OrgCtx = Depends(org_ct
     errs = db.scalars(select(ErrorGroup).where(ErrorGroup.organization_id == ctx.org_id, ErrorGroup.service == service, ErrorGroup.status == "open")
                       .order_by(ErrorGroup.last_seen_at.desc()).limit(10)).all()
     return {
-        "service": service, "minutes": minutes, "bucket_seconds": bucket, "summary": _stats(summary, minutes),
+        "service": service, "minutes": minutes, "bucket_seconds": bucket, "summary": {**_stats(summary, minutes), "apdex": _apdex(summary)},
+        "settings": {"apdex_t_ms": t_ms}, "language": reg.language if reg else None, "sdk": reg.sdk if reg else None,
+        "version": reg.version if reg else None, "environment": reg.environment if reg else None,
+        "breakdown": breakdown, "deployments": [_deploy_out(d) for d in deploys],
+        "externals": [{"category": r.category, "peer": r.peer, "calls": r.calls, "throughput_rpm": round(r.calls / minutes, 2), "avg_ms": round(r.avg or 0, 1),
+                       "p95_ms": round(r.p95 or 0, 1), "errors": r.errors} for r in ext],
+        "instances": [{"host": r.host_name, "version": r.service_version, "requests": r.n, "last_seen": r.last} for r in hosts],
         "endpoints": [{"endpoint": r.endpoint, **_stats(r, minutes)} for r in eps],
-        "series": [{"t": r.bucket, "requests": r.requests, "errors": r.errors, "p50_ms": round(r.p50 or 0, 1), "p95_ms": round(r.p95 or 0, 1)} for r in series],
+        "series": [{"t": r.bucket, "requests": r.requests, "errors": r.errors, "p50_ms": round(r.p50 or 0, 1), "p95_ms": round(r.p95 or 0, 1),
+                    "apdex": _apdex(r)} for r in series],
         "db_queries": [{"system": r.db_system, "statement": r.db_statement, "calls": r.calls, "avg_ms": round(r.avg, 1), "p95_ms": round(r.p95, 1),
                         "max_ms": round(r.max, 1), "total_ms": round(r.total, 1)} for r in q],
         "recent_traces": [_root_out(s) for s in recent], "slowest_traces": [_root_out(s) for s in slow],
@@ -273,6 +418,7 @@ def trace(trace_id: str, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(g
     return {
         "trace_id": trace_id.lower(), "start": t0, "duration_ms": round((end - t0).total_seconds() * 1000, 3),
         "services": sorted({s.service for s in spans}), "error": any(s.error for s in spans), "span_count": len(spans),
+        "logs": _trace_logs(db, ctx.org_id, trace_id.lower(), t0),
         "spans": [{"span_id": s.span_id, "parent_span_id": s.parent_span_id, "depth": d, "service": s.service, "name": s.name, "kind": s.kind,
                    "offset_ms": round((s.start_ts - t0).total_seconds() * 1000, 3), "duration_ms": s.duration_ms, "error": s.error,
                    "status_message": s.status_message, "http_method": s.http_method, "http_route": s.http_route, "http_status": s.http_status,
@@ -324,3 +470,79 @@ def patch_error(error_id: uuid.UUID, body: ErrorPatch, request: Request, ctx: Or
     audit.record(db, f"apm_error.{body.status}", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="error_group", resource_id=e.id)
     db.commit()
     return _err_out(e)
+
+
+def _trace_logs(db: Session, org_id, trace_id: str, around: datetime) -> list[dict]:
+    rows = db.scalars(select(LogLine).where(LogLine.organization_id == org_id, LogLine.trace_id == trace_id,
+                                            LogLine.ts >= around - timedelta(hours=1), LogLine.ts <= around + timedelta(hours=1))
+                      .order_by(LogLine.ts, LogLine.id).limit(500)).all()
+    return [{"ts": r.ts, "level": r.level, "message": r.message, "span_id": r.span_id, "service": r.service} for r in rows]
+
+
+@router.patch("/api/v1/apm/services/{service}/settings")
+def service_settings(service: str, body: ServiceSettingsIn, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
+    reg = db.scalar(select(ApmService).where(ApmService.organization_id == ctx.org_id, ApmService.name == service))
+    if reg is None:
+        raise not_found("Service")
+    reg.apdex_t_ms = body.apdex_t_ms
+    audit.record(db, "apm_service.settings", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="apm_service", resource_id=reg.id,
+                 meta={"apdex_t_ms": body.apdex_t_ms})
+    db.commit()
+    return {"service": service, "apdex_t_ms": reg.apdex_t_ms}
+
+
+@router.get("/api/v1/apm/map")
+def service_map(minutes: int = 60, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Services and what they call: service-to-service edges from parent/child spans, plus databases, caches and external hosts."""
+    start, _, _ = _window(minutes)
+    child, parent = aliased(Span), aliased(Span)
+    svc_edges = db.execute(
+        select(parent.service.label("src"), child.service.label("dst"), func.count().label("calls"), func.avg(child.duration_ms).label("avg"),
+               func.count().filter(child.error.is_(True)).label("errors"))
+        .join(parent, and_(parent.organization_id == child.organization_id, parent.trace_id == child.trace_id, parent.span_id == child.parent_span_id))
+        .where(child.organization_id == ctx.org_id, child.start_ts >= start, parent.start_ts >= start - timedelta(minutes=10),
+               child.service != parent.service, child.is_root.is_(True))
+        .group_by(parent.service, child.service).limit(500)
+    ).all()
+    leaf_edges = db.execute(
+        select(Span.service.label("src"), Span.peer.label("dst"), Span.category, func.count().label("calls"), func.avg(Span.duration_ms).label("avg"),
+               func.count().filter(Span.error.is_(True)).label("errors"))
+        .where(Span.organization_id == ctx.org_id, Span.start_ts >= start, Span.peer.is_not(None), Span.category.in_(("db", "cache", "external", "messaging")))
+        .group_by(Span.service, Span.peer, Span.category).order_by(func.count().desc()).limit(300)
+    ).all()
+    svc = {i["service"]: i for i in services(minutes, ctx, db)["items"]}
+    known = set(svc)
+    nodes = {name: {"id": name, "type": "service", **{k: v for k, v in data.items() if k != "service"}} for name, data in svc.items()}
+    edges = []
+    for e in svc_edges:
+        for n in (e.src, e.dst):
+            nodes.setdefault(n, {"id": n, "type": "service"})
+        edges.append({"source": e.src, "target": e.dst, "type": "service", "calls": e.calls, "avg_ms": round(e.avg or 0, 1), "errors": e.errors})
+    called = {(e["source"], e["target"]) for e in edges}
+    for e in leaf_edges:
+        # a client span whose peer is a monitored service is already drawn as a service edge
+        if e.dst in known and (e.src, e.dst) in called:
+            continue
+        nodes.setdefault(e.dst, {"id": e.dst, "type": e.category})
+        edges.append({"source": e.src, "target": e.dst, "type": e.category, "calls": e.calls, "avg_ms": round(e.avg or 0, 1), "errors": e.errors})
+    return {"minutes": minutes, "nodes": list(nodes.values()), "edges": edges}
+
+
+@router.get("/api/v1/apm/metrics")
+def app_metrics(service: str | None = None, name: str | None = Query(None, max_length=200), minutes: int = 60,
+                ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Without `name`: the metric names received. With `name`: the series (average per bucket)."""
+    start, _, bucket = _window(minutes)
+    cond = [AppMetricPoint.organization_id == ctx.org_id, AppMetricPoint.ts >= start]
+    if service:
+        cond.append(AppMetricPoint.service == service)
+    if not name:
+        rows = db.execute(select(AppMetricPoint.service, AppMetricPoint.name, AppMetricPoint.unit, AppMetricPoint.kind, func.count())
+                          .where(*cond).group_by(AppMetricPoint.service, AppMetricPoint.name, AppMetricPoint.unit, AppMetricPoint.kind)
+                          .order_by(AppMetricPoint.service, AppMetricPoint.name).limit(1000)).all()
+        return {"items": [{"service": s_, "name": n, "unit": u, "kind": k, "points": c} for s_, n, u, k, c in rows]}
+    b = func.date_bin(timedelta(seconds=bucket), AppMetricPoint.ts, datetime(2000, 1, 1, tzinfo=timezone.utc)).label("bucket")
+    agg = func.avg(AppMetricPoint.value)  # gauges, cumulative sums (latest level) and histogram means all read best as an average per bucket
+    rows = db.execute(select(b, agg.label("v"), func.max(AppMetricPoint.unit)).where(*cond, AppMetricPoint.name == name).group_by(b).order_by(b)).all()
+    return {"name": name, "bucket_seconds": bucket, "points": [{"t": t, "value": round(v, 4) if v is not None else None} for t, v, _ in rows],
+            "unit": rows[0][2] if rows else None}
