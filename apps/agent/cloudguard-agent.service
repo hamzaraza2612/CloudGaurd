@@ -1,0 +1,32 @@
+[Unit]
+Description=CloudGuard monitoring agent
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudguard-agent
+Group=cloudguard-agent
+ExecStart=/usr/bin/python3 /opt/cloudguard-agent/cloudguard_agent.py run
+Restart=always
+RestartSec=10
+# exit code 3 = credential revoked; do not hammer the API
+RestartPreventExitStatus=3
+Environment=CLOUDGUARD_CONFIG=/etc/cloudguard/agent.json
+Environment=CLOUDGUARD_STATE_DIR=/var/lib/cloudguard-agent
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cloudguard-agent
+ReadOnlyPaths=/etc/cloudguard
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=256M
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target

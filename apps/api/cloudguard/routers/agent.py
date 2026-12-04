@@ -152,3 +152,8 @@ def install_script():
 @router.get("/cloudguard-agent.py", response_class=PlainTextResponse)
 def agent_source():
     return PlainTextResponse((AGENT_DIR / "cloudguard_agent.py").read_text(), media_type="text/x-python")
+
+
+@router.get("/cloudguard-agent.service", response_class=PlainTextResponse)
+def agent_unit():
+    return PlainTextResponse((AGENT_DIR / "cloudguard-agent.service").read_text(), media_type="text/plain")

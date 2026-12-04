@@ -174,7 +174,7 @@ def handle_event(db: Session, provider_name: str, event: dict) -> BillingEvent:
     existing = db.scalar(select(BillingEvent).where(BillingEvent.provider == provider_name, BillingEvent.event_id == event_id))
     if existing and existing.status in ("processed", "ignored"):
         return existing
-    be = existing or BillingEvent(provider=provider_name, event_id=event_id, type=str(event.get("type", ""))[:128], payload=event)
+    be = existing or BillingEvent(provider=provider_name, event_id=event_id, type=str(event.get("type", ""))[:128], payload=event, attempts=0, status="received")
     if existing is None:
         db.add(be)
     be.attempts += 1

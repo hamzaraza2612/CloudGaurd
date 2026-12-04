@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""CloudGuard Linux agent (stdlib only).
+
+Collects host metrics, Docker container inventory and container logs, and pushes them outbound over HTTPS.
+It never accepts or executes commands from the control plane; server responses only carry configuration.
+
+Usage:
+  cloudguard-agent enroll --url https://cloudguard.example.com --token cge_xxx [--name NAME]
+  cloudguard-agent run
+  cloudguard-agent status
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import gzip
+import hashlib
+import http.client
+import json
+import logging
+import os
+import platform
+import random
+import socket
+import ssl
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
+
+UTC = timezone.utc
+
+VERSION = "0.1.0"
+CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
+STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
+DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
+REAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "f2fs", "jfs", "reiserfs", "ntfs", "exfat"}
+SUPPORTED_DRIVERS = {"json-file", "local", "journald"}
+MAX_LINE = 16 * 1024
+READ_CAP_PER_CONTAINER = 4 * 1024 * 1024  # bytes per collection cycle (backpressure)
+CHUNK_TARGET = 1024 * 1024  # uncompressed bytes per chunk
+SPOOL_MAX_BYTES = 200 * 1024 * 1024
+METRIC_QUEUE_MAX = 360
+OVERLAP_SECONDS = 5
+
+log = logging.getLogger("cloudguard-agent")
+
+
+# ---------------------------------------------------------------- helpers
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
+    tmp = f"{path}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def parse_ts(s: str) -> tuple[int, int] | None:
+    """RFC3339Nano 'YYYY-MM-DDTHH:MM:SS[.fffffffff]Z' -> (unix seconds, nanoseconds)."""
+    try:
+        if not s.endswith("Z"):
+            return None
+        base, _, frac = s[:-1].partition(".")
+        dt = datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
+        return int(dt.timestamp()), int((frac + "000000000")[:9]) if frac else 0
+    except ValueError:
+        return None
+
+
+def ts_date(t: tuple[int, int]) -> str:
+    return datetime.fromtimestamp(t[0], UTC).date().isoformat()
+
+
+def ts_iso(t: tuple[int, int]) -> str:
+    return datetime.fromtimestamp(t[0], UTC).strftime("%Y-%m-%dT%H:%M:%S") + f".{t[1]:09d}Z"
+
+
+class Backoff:
+    def __init__(self, base=2.0, cap=300.0):
+        self.base, self.cap, self.n, self.until = base, cap, 0, 0.0
+
+    def ready(self) -> bool:
+        return time.monotonic() >= self.until
+
+    def fail(self, minimum: float = 0) -> None:
+        self.n += 1
+        delay = min(self.cap, self.base * 2 ** min(self.n, 10)) * random.uniform(0.5, 1.5)
+        self.until = time.monotonic() + max(delay, minimum)
+
+    def ok(self) -> None:
+        self.n, self.until = 0, 0.0
+
+
+# ---------------------------------------------------------------- API client
+class ApiError(Exception):
+    def __init__(self, status: int, detail: str = ""):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status, self.detail = status, detail
+
+
+class Api:
+    def __init__(self, url: str, credential: str | None = None, ca_file: str | None = None):
+        self.url = url.rstrip("/")
+        self.credential = credential
+        self.ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+        if self.url.startswith("http://"):
+            log.warning("API URL is not HTTPS; use only for local testing")
+
+    def call(self, method: str, path: str, body=None, raw: bytes | None = None, timeout: float = 30) -> dict:
+        headers = {"user-agent": f"cloudguard-agent/{VERSION}"}
+        data = None
+        if raw is not None:
+            data, headers["content-type"] = raw, "application/gzip"
+        elif body is not None:
+            data, headers["content-type"] = json.dumps(body, default=str).encode(), "application/json"
+        if self.credential:
+            headers["authorization"] = f"Bearer {self.credential}"
+        req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self.ctx if self.url.startswith("https") else None) as r:
+                out = r.read()
+                return json.loads(out) if out else {}
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.loads(e.read()).get("detail", "")
+            except Exception:
+                detail = ""
+            raise ApiError(e.code, str(detail)[:300]) from None
+
+
+# ---------------------------------------------------------------- Docker (unix socket)
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float = 30):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self.path)
+        self.sock = s
+
+
+class Docker:
+    def __init__(self, sock: str = DOCKER_SOCK):
+        self.sock = sock
+
+    def _req(self, path: str, timeout: float = 15):
+        c = UnixHTTPConnection(self.sock, timeout)
+        c.request("GET", path, headers={"host": "docker"})
+        r = c.getresponse()
+        return c, r
+
+    def get(self, path: str):
+        c, r = self._req(path)
+        try:
+            body = r.read()
+            if r.status >= 400:
+                raise RuntimeError(f"docker API {r.status}")
+            return json.loads(body)
+        finally:
+            c.close()
+
+    def available(self) -> tuple[bool, str | None, str | None]:
+        if not os.path.exists(self.sock):
+            return False, None, "Docker socket not found"
+        try:
+            v = self.get("/version")
+            return True, v.get("Version"), None
+        except PermissionError:
+            return False, None, "Permission denied on Docker socket (agent user must be in the docker group)"
+        except Exception as e:
+            return False, None, f"Docker unavailable: {type(e).__name__}"
+
+    def containers(self) -> list[dict]:
+        out = []
+        for c in self.get("/containers/json?all=1"):
+            try:
+                ins = self.get(f"/containers/{c['Id']}/json")
+            except Exception:
+                continue
+            st = ins.get("State", {})
+            tdef = lambda v: None if not v or v.startswith("0001-") else v  # noqa: E731
+            out.append({
+                "docker_id": c["Id"], "name": (ins.get("Name") or c["Names"][0]).lstrip("/"), "image": c.get("Image"),
+                "state": st.get("Status", c.get("State", "unknown")), "status": c.get("Status"), "created_at": tdef(ins.get("Created")),
+                "started_at": tdef(st.get("StartedAt")), "finished_at": tdef(st.get("FinishedAt")), "restart_count": ins.get("RestartCount"),
+                "exit_code": st.get("ExitCode"), "log_driver": (ins.get("HostConfig") or {}).get("LogConfig", {}).get("Type"),
+                "labels": dict(list(((ins.get("Config") or {}).get("Labels") or {}).items())[:50]),
+                "_tty": bool((ins.get("Config") or {}).get("Tty")),
+            })
+        return out
+
+    def logs(self, docker_id: str, since: tuple[int, int], tty: bool, cap: int):
+        """Yields (stream, raw_line_bytes) incrementally, reading at most `cap` bytes."""
+        q = urllib.parse.urlencode({"stdout": 1, "stderr": 1, "timestamps": 1, "follow": 0, "since": f"{since[0]}.{since[1]:09d}"})
+        c, r = self._req(f"/containers/{docker_id}/logs?{q}", timeout=30)
+        try:
+            if r.status >= 400:
+                raise RuntimeError(f"docker logs API {r.status}")
+            read = 0
+            if tty:
+                buf = b""
+                while read < cap:
+                    part = r.read(65536)
+                    if not part:
+                        break
+                    read += len(part)
+                    buf += part
+                    *lines, buf = buf.split(b"\n")
+                    for ln in lines:
+                        yield "stdout", ln
+                if buf and read < cap:
+                    yield "stdout", buf
+                return
+            while read < cap:
+                hdr = r.read(8)
+                if len(hdr) < 8:
+                    break
+                stype, size = hdr[0], struct.unpack(">I", hdr[4:8])[0]
+                payload = r.read(size)
+                read += 8 + size
+                yield ("stderr" if stype == 2 else "stdout"), payload.rstrip(b"\n")
+        finally:
+            c.close()
+
+
+# ---------------------------------------------------------------- metrics
+class Metrics:
+    def __init__(self):
+        self.prev_cpu = None
+        self.prev_net = None
+
+    @staticmethod
+    def _read(path: str) -> str:
+        with open(path) as f:
+            return f.read()
+
+    def cpu(self) -> float | None:
+        vals = [int(x) for x in self._read("/proc/stat").splitlines()[0].split()[1:]]
+        idle, total = vals[3] + (vals[4] if len(vals) > 4 else 0), sum(vals[:8])
+        prev, self.prev_cpu = self.prev_cpu, (idle, total)
+        if prev is None or total == prev[1]:
+            return None
+        return round(100.0 * (1 - (idle - prev[0]) / (total - prev[1])), 2)
+
+    def mem(self) -> dict:
+        info = {}
+        for ln in self._read("/proc/meminfo").splitlines():
+            k, v = ln.split(":", 1)
+            info[k] = int(v.split()[0]) * 1024
+        total, avail = info.get("MemTotal", 0), info.get("MemAvailable", info.get("MemFree", 0))
+        st, sf = info.get("SwapTotal", 0), info.get("SwapFree", 0)
+        return {"mem_total": total, "mem_available": avail, "mem_used": total - avail, "mem_percent": round(100 * (total - avail) / total, 2) if total else None,
+                "swap_percent": round(100 * (st - sf) / st, 2) if st else 0.0}
+
+    def disks(self) -> list[dict]:
+        out, seen = [], set()
+        root = os.environ.get("CLOUDGUARD_HOST_ROOT", "")
+        for ln in self._read("/proc/mounts").splitlines():
+            dev, mnt, fstype = ln.split()[:3]
+            if fstype not in REAL_FS or dev in seen or mnt.startswith(("/snap", "/var/lib/docker")):
+                continue
+            seen.add(dev)
+            try:
+                st = os.statvfs(root + mnt if root else mnt)
+            except OSError:
+                continue
+            total = st.f_blocks * st.f_frsize
+            used = total - st.f_bfree * st.f_frsize
+            avail_total = used + st.f_bavail * st.f_frsize
+            if total:
+                out.append({"mount": mnt, "fstype": fstype, "total": total, "used": used, "percent": round(100 * used / avail_total, 2) if avail_total else 0})
+        return out[:64]
+
+    def net(self) -> tuple[list[dict], float | None, float | None]:
+        ifaces = []
+        for ln in self._read("/proc/net/dev").splitlines()[2:]:
+            name, rest = ln.split(":", 1)
+            name, f = name.strip(), rest.split()
+            if name.startswith(("veth", "br-")):
+                continue
+            try:
+                up = self._read(f"/sys/class/net/{name}/operstate").strip() in ("up", "unknown")
+            except OSError:
+                up = True
+            ifaces.append({"name": name[:64], "up": up, "rx_bytes": int(f[0]), "tx_bytes": int(f[8])})
+        now = time.monotonic()
+        rx = sum(i["rx_bytes"] for i in ifaces if i["name"] != "lo")
+        tx = sum(i["tx_bytes"] for i in ifaces if i["name"] != "lo")
+        prev, self.prev_net = self.prev_net, (now, rx, tx)
+        if prev is None or now <= prev[0] or rx < prev[1] or tx < prev[2]:
+            return ifaces[:64], None, None
+        dt = now - prev[0]
+        return ifaces[:64], round((rx - prev[1]) / dt, 1), round((tx - prev[2]) / dt, 1)
+
+    def sample(self) -> dict:
+        load = os.getloadavg()
+        ifaces, rx, tx = self.net()
+        return {"ts": utcnow().isoformat(), "cpu_percent": self.cpu(), **self.mem(), "load1": round(load[0], 2), "load5": round(load[1], 2),
+                "load15": round(load[2], 2), "uptime_seconds": int(float(self._read("/proc/uptime").split()[0])), "disks": self.disks(),
+                "interfaces": ifaces, "net_rx_rate": rx, "net_tx_rate": tx}
+
+
+def host_info() -> dict:
+    osr = {}
+    for p in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            for ln in open(p):
+                if "=" in ln:
+                    k, v = ln.rstrip().split("=", 1)
+                    osr[k] = v.strip('"')
+            break
+        except OSError:
+            continue
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))  # no packet is sent for UDP connect
+        ips.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return {"hostname": socket.gethostname()[:255], "os_name": osr.get("NAME", platform.system()), "os_version": osr.get("VERSION_ID", ""),
+            "kernel": platform.release()[:120], "arch": platform.machine(), "agent_version": VERSION, "ip_addresses": ips}
+
+
+# ---------------------------------------------------------------- log collection
+class LogCollector:
+    """Incremental Docker log reader with durable checkpoints and an on-disk bounded spool."""
+
+    def __init__(self, docker: Docker, state_dir: str):
+        self.docker = docker
+        self.spool = os.path.join(state_dir, "spool")
+        self.ckpt_path = os.path.join(state_dir, "checkpoints.json")
+        os.makedirs(self.spool, mode=0o700, exist_ok=True)
+        try:
+            self.ckpt = json.load(open(self.ckpt_path))
+        except (OSError, ValueError):
+            self.ckpt = {}
+        self.dropped = False
+
+    def _save_ckpt(self) -> None:
+        atomic_write(self.ckpt_path, json.dumps(self.ckpt).encode())
+
+    def _spool_size(self) -> int:
+        return sum(os.path.getsize(os.path.join(self.spool, f)) for f in os.listdir(self.spool))
+
+    def _enforce_spool_cap(self) -> None:
+        files = sorted((f for f in os.listdir(self.spool) if f.endswith(".gz")), key=lambda f: os.path.getmtime(os.path.join(self.spool, f)))
+        while files and self._spool_size() > SPOOL_MAX_BYTES:
+            f = files.pop(0)
+            for ext in (".gz", ".json"):
+                try:
+                    os.unlink(os.path.join(self.spool, f[:-3] + ext))
+                except OSError:
+                    pass
+            self.dropped = True
+            log.warning("log spool full; dropped oldest chunk")
+
+    def _write_chunk(self, docker_id: str, day: str, lines: list[str], first, last) -> None:
+        raw = ("\n".join(lines) + "\n").encode()
+        gz = gzip.compress(raw, 6)
+        cid = uuid.uuid4().hex
+        base = os.path.join(self.spool, f"{int(time.time() * 1000):015d}_{docker_id[:16]}_{day}_{cid}")
+        meta = {"docker_id": docker_id, "date": day, "chunk_id": cid, "compressed_size": len(gz), "uncompressed_size": len(raw), "line_count": len(lines),
+                "sha256": hashlib.sha256(gz).hexdigest(), "first_ts": ts_iso(first), "last_ts": ts_iso(last), "truncated": self.dropped}
+        atomic_write(base + ".gz", gz)
+        atomic_write(base + ".json", json.dumps(meta).encode())  # .json written last marks the chunk complete
+        self.dropped = False
+
+    def collect(self, containers: list[dict], retention_days: int) -> int:
+        total = 0
+        horizon = utcnow().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=retention_days - 1)
+        live = {c["docker_id"] for c in containers}
+        for did in list(self.ckpt):
+            if did not in live:
+                del self.ckpt[did]
+        for c in containers:
+            if (c.get("log_driver") or "json-file") not in SUPPORTED_DRIVERS:
+                continue
+            did = c["docker_id"]
+            ck = self.ckpt.get(did) or {"ts": [int(horizon.timestamp()), 0], "recent": []}
+            max_ts = tuple(ck["ts"])
+            # Re-read an overlap window: stdout/stderr lines can be written slightly out of timestamp order.
+            since = (max(max_ts[0] - OVERLAP_SECONDS, int(horizon.timestamp())), max_ts[1])
+            recent = {(r[0], r[1], r[2]) for r in ck.get("recent", [])}
+            groups: dict[str, list] = collections.OrderedDict()  # day -> [lines, first, last, size]
+            new_bytes = 0
+            try:
+                # cap on new bytes per cycle (backpressure); the raw read cap also covers the re-read overlap
+                for stream, payload in self.docker.logs(did, since, c.get("_tty", False), READ_CAP_PER_CONTAINER * 8):
+                    if new_bytes >= READ_CAP_PER_CONTAINER:
+                        break
+                    text = payload.decode("utf-8", errors="replace")
+                    tss, _, msg = text.partition(" ")
+                    t = parse_ts(tss)
+                    if t is None:
+                        continue
+                    key = (t[0], t[1], hashlib.sha1(payload).hexdigest()[:16])
+                    if key in recent:
+                        continue  # already collected
+                    recent.add(key)
+                    new_bytes += len(payload)
+                    if t > max_ts:
+                        max_ts = t
+                    if len(msg) > MAX_LINE:
+                        msg = msg[:MAX_LINE] + " [truncated by cloudguard]"
+                    msg = msg.replace("\r", "")
+                    day = ts_date(t)
+                    g = groups.setdefault(day, [[], t, t, 0])
+                    line = f"{ts_iso(t)} {stream} {msg}"
+                    g[0].append(line)
+                    g[1], g[2] = min(g[1], t), max(g[2], t)
+                    g[3] += len(line) + 1
+                    total += 1
+                    if g[3] >= CHUNK_TARGET:
+                        self._write_chunk(did, day, g[0], g[1], g[2])
+                        del groups[day]
+            except Exception as e:
+                log.warning("log read failed", extra={"container": did[:12], "error": type(e).__name__})
+            for day, (lines, first, last, _) in groups.items():
+                if lines:
+                    self._write_chunk(did, day, lines, first, last)
+            keep = sorted(k for k in recent if k[0] >= max_ts[0] - OVERLAP_SECONDS - 1)[-20000:]
+            self.ckpt[did] = {"ts": list(max_ts), "recent": [list(k) for k in keep]}
+            self._save_ckpt()  # checkpoint only after chunks are durably spooled
+        self._enforce_spool_cap()
+        return total
+
+    def pending(self) -> list[str]:
+        return sorted(f[:-5] for f in os.listdir(self.spool) if f.endswith(".json"))
+
+    def upload(self, api: Api, on_unknown_container) -> int:
+        sent = 0
+        for base in self.pending()[:200]:
+            path = os.path.join(self.spool, base)
+            try:
+                meta = json.load(open(path + ".json"))
+                data = open(path + ".gz", "rb").read()
+            except (OSError, ValueError):
+                self._drop(path)
+                continue
+            try:
+                r = api.call("POST", "/api/v1/agent/logs/upload-session", meta)
+                if r.get("status") == "ready":
+                    api.call("PUT", r["upload_path"], raw=data, timeout=120)
+                    api.call("POST", "/api/v1/agent/logs/complete-upload", {"upload_id": r["upload_id"]})
+                self._drop(path)
+                sent += 1
+            except ApiError as e:
+                if e.status in (403, 410, 413, 422, 429, 400):
+                    # disabled, expired, too large, unsupported, over quota or invalid: never retry this chunk
+                    log.info("log chunk discarded", extra={"status": e.status, "detail": e.detail})
+                    self._drop(path)
+                    continue
+                if e.status == 404:
+                    on_unknown_container()
+                raise
+        return sent
+
+    def _drop(self, path: str) -> None:
+        for ext in (".json", ".gz"):
+            try:
+                os.unlink(path + ext)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- main loop
+class Agent:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.api = Api(cfg["api_url"], cfg["credential"], cfg.get("ca_file"))
+        self.metrics = Metrics()
+        self.docker = Docker(cfg.get("docker_socket", DOCKER_SOCK))
+        self.docker_enabled = cfg.get("docker", True)
+        self.queue: collections.deque = collections.deque(maxlen=METRIC_QUEUE_MAX)
+        self.interval = int(cfg.get("interval_seconds", 30))
+        self.logs_enabled = cfg.get("logs", True)
+        self.server_logs_enabled = True
+        self.retention = 7
+        self.collector = LogCollector(self.docker, cfg.get("state_dir", STATE_DIR)) if self.docker_enabled else None
+        self.containers: list[dict] = []
+        self.docker_state = (False, None, "Docker monitoring disabled")
+        self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs")}
+        self.due = {"sample": 0.0, "hb": 0.0, "snap": 0.0, "logs": 5.0}
+        self.last_ok: str | None = None
+
+    def _apply_config(self, conf: dict) -> None:
+        self.interval = max(10, min(300, int(conf.get("interval_seconds", self.interval))))
+        self.server_logs_enabled = bool(conf.get("log_collection_enabled", True))
+        self.retention = int(conf.get("log_retention_days", 7))
+
+    def _guard(self, name: str, fn) -> None:
+        if not self.bo[name].ready():
+            return
+        try:
+            fn()
+            self.bo[name].ok()
+            self.last_ok = utcnow().isoformat()
+        except ApiError as e:
+            if e.status == 401:
+                log.error("agent credential rejected (revoked or deleted server); stopping")
+                sys.exit(3)
+            self.bo[name].fail(minimum=300 if e.status in (402, 403) else 0)
+            log.warning("api call failed", extra={"task": name, "status": e.status, "detail": e.detail})
+        except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as e:
+            self.bo[name].fail()
+            log.warning("network error", extra={"task": name, "error": type(e).__name__})
+
+    def heartbeat(self) -> None:
+        ok, ver, err = self.docker_state
+        r = self.api.call("POST", "/api/v1/agent/heartbeat", {**host_info(), "queue_size": len(self.queue), "docker_available": ok, "docker_version": ver, "docker_error": err})
+        self._apply_config(r.get("config", {}))
+
+    def send_metrics(self) -> None:
+        while self.queue:
+            batch = list(self.queue)[:100]
+            self.api.call("POST", "/api/v1/agent/metrics", {"samples": batch})
+            for _ in batch:
+                self.queue.popleft()
+
+    def snapshot(self) -> None:
+        if self.docker_enabled:
+            self.docker_state = self.docker.available()
+            self.containers = self.docker.containers() if self.docker_state[0] else []
+        body = {"docker_available": self.docker_state[0], "docker_version": self.docker_state[1], "docker_error": self.docker_state[2],
+                "containers": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.containers]}
+        self.api.call("POST", "/api/v1/agent/containers/snapshot", body)
+
+    def logs(self) -> None:
+        if not (self.collector and self.logs_enabled and self.server_logs_enabled and self.docker_state[0]):
+            return
+        self.collector.collect(self.containers, self.retention)
+        self.collector.upload(self.api, lambda: self.due.__setitem__("snap", 0))
+
+    def run(self) -> None:
+        log.info("agent started", extra={"version": VERSION, "api": self.cfg["api_url"]})
+        self.metrics.cpu()
+        self.metrics.net()
+        start = time.monotonic()
+        while True:
+            now = time.monotonic() - start
+            if now >= self.due["sample"]:
+                try:
+                    self.queue.append(self.metrics.sample())
+                except OSError as e:
+                    log.warning("metric collection failed", extra={"error": type(e).__name__})
+                self.due["sample"] = now + self.interval
+                self._guard("hb", self.heartbeat)
+                self._guard("metrics", self.send_metrics)
+            if now >= self.due["snap"]:
+                self._guard("snap", self.snapshot)
+                self.due["snap"] = now + max(30, self.interval)
+            if now >= self.due["logs"]:
+                self._guard("logs", self.logs)
+                self.due["logs"] = now + 10
+            time.sleep(1)
+
+
+def load_config() -> dict:
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+
+def cmd_enroll(args) -> None:
+    info = host_info()
+    api = Api(args.url, None, args.ca_file)
+    try:
+        r = api.call("POST", "/api/v1/agent/enroll", {**info, "token": args.token})
+    except ApiError as e:
+        sys.exit(f"Enrollment failed: {e.detail or e.status}")
+    cfg = {"api_url": args.url.rstrip("/"), "server_id": r["server_id"], "credential": r["credential"], "interval_seconds": r["config"]["interval_seconds"],
+           "docker": not args.no_docker, "logs": not args.no_logs, "state_dir": STATE_DIR}
+    if args.ca_file:
+        cfg["ca_file"] = args.ca_file
+    os.makedirs(os.path.dirname(CONFIG_PATH), mode=0o750, exist_ok=True)
+    atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2).encode(), 0o600)
+    print(f"Enrolled as server {r['server_id']}. Config written to {CONFIG_PATH}")
+
+
+def cmd_status(_args) -> None:
+    cfg = load_config()
+    spool = os.path.join(cfg.get("state_dir", STATE_DIR), "spool")
+    pending = len([f for f in os.listdir(spool) if f.endswith(".json")]) if os.path.isdir(spool) else 0
+    ok, ver, err = Docker(cfg.get("docker_socket", DOCKER_SOCK)).available()
+    print(json.dumps({"version": VERSION, "api_url": cfg["api_url"], "server_id": cfg["server_id"], "docker_available": ok, "docker_version": ver,
+                      "docker_error": err, "pending_log_chunks": pending}, indent=2))
+
+
+class JsonLog(logging.Formatter):
+    def format(self, r):
+        d = {"ts": utcnow().isoformat(), "level": r.levelname, "msg": r.getMessage()}
+        for k in ("task", "status", "detail", "error", "container", "version", "api"):
+            if hasattr(r, k):
+                d[k] = getattr(r, k)
+        return json.dumps(d)
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="cloudguard-agent")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    e = sp.add_parser("enroll")
+    e.add_argument("--url", required=True)
+    e.add_argument("--token", required=True)
+    e.add_argument("--ca-file")
+    e.add_argument("--no-docker", action="store_true")
+    e.add_argument("--no-logs", action="store_true")
+    sp.add_parser("run")
+    sp.add_parser("status")
+    sp.add_parser("version")
+    args = ap.parse_args(argv)
+    h = logging.StreamHandler(sys.stdout)
+    h.setFormatter(JsonLog())
+    logging.basicConfig(level=logging.INFO, handlers=[h])
+    if args.cmd == "enroll":
+        cmd_enroll(args)
+    elif args.cmd == "run":
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        Agent(load_config()).run()
+    elif args.cmd == "status":
+        cmd_status(args)
+    else:
+        print(VERSION)
+
+
+if __name__ == "__main__":
+    main()
