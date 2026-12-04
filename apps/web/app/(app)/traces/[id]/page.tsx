@@ -49,15 +49,15 @@ export default function Trace() {
             ))}
           </div>
         </Card>
-        <Card title="Span details">
+        <Card title="Span details" className="min-w-0 overflow-hidden">
           {!span ? <p className="text-sm text-zinc-500">Select a span to see its attributes, SQL and exceptions.</p> : (
-            <div className="grid gap-3 text-sm">
+            <div className="grid min-w-0 gap-3 text-sm">
               <div><div className="font-semibold">{span.name}</div><div className="text-xs text-zinc-500">{span.service} · {KIND[span.kind] || span.kind} · starts at +{ms(span.offset_ms)} · {ms(span.duration_ms)}</div></div>
               {span.status_message && <div className="rounded bg-red-50 p-2 text-red-800 dark:bg-red-950 dark:text-red-200">{span.status_message}</div>}
               {span.db_statement && <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-zinc-100 p-2 font-mono text-xs dark:bg-zinc-800">{span.db_statement}</pre>}
               {(span.events || []).filter((e: any) => e.name === "exception").map((e: any, i: number) => (
-                <div key={i} className="rounded border border-red-200 p-2 dark:border-red-900">
-                  <div className="font-mono text-xs font-semibold text-red-600">{String(e.attributes?.["exception.type"] || "Exception")}: {String(e.attributes?.["exception.message"] || "")}</div>
+                <div key={i} className="min-w-0 overflow-hidden rounded border border-red-200 p-2 dark:border-red-900">
+                  <div className="break-words font-mono text-xs font-semibold text-red-600">{String(e.attributes?.["exception.type"] || "Exception")}: {String(e.attributes?.["exception.message"] || "")}</div>
                   {e.attributes?.["exception.stacktrace"] && <pre className="mt-1 max-h-64 overflow-auto whitespace-pre font-mono text-[11px]">{String(e.attributes["exception.stacktrace"])}</pre>}
                 </div>
               ))}

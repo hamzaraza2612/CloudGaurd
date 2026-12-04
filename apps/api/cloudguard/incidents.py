@@ -117,17 +117,23 @@ def explain(db: Session, alert: Alert) -> dict:
                           .where(ContainerEvent.server_id == srv.id, ContainerEvent.ts >= start, ContainerEvent.ts <= end).order_by(ContainerEvent.ts)).all()
         for e, cname in rows:
             d = e.data or {}
+            own = alert.container_id is not None and e.container_id == alert.container_id
+            notable = e.event in ("stopped", "died", "restarted", "restarting")
+            # other containers' routine lifecycle (deploys, created/removed) is noise for this alert
+            if not own and not notable and alert.container_id is not None:
+                continue
             txt = f"Container {cname} {e.event}"
             if d.get("exit_code") not in (None, 0):
                 txt += f" (exit code {d['exit_code']})"
-            sev = "warning" if e.event in ("stopped", "died", "restarted", "restarting", "removed") else "info"
+            sev = "warning" if notable or e.event == "removed" else "info"
             timeline.append({"ts": e.ts, "kind": "container", "severity": sev, "text": txt})
             if e.event in ("restarted", "restarting"):
                 restarts[cname] += 1
+            w = 1.0 if own or alert.container_id is None else 0.5
             if d.get("exit_code") == 137:
-                ev("memory", 2, f"{cname} exited with code 137 (killed, usually out of memory)")
+                ev("memory", 3 * w, f"{cname} exited with code 137 (killed: usually out of memory, or a manual kill)")
             elif e.event in ("stopped", "died"):
-                ev("container_stopped", 1, f"{cname} stopped" + (f" with exit code {d.get('exit_code')}" if d.get("exit_code") else ""))
+                ev("container_stopped", w, f"{cname} stopped" + (f" with exit code {d.get('exit_code')}" if d.get("exit_code") else ""))
         for cname, k in restarts.items():
             if k >= 2:
                 ev("crash_loop", 1 + k, f"{cname} restarted {k} times")
@@ -218,6 +224,9 @@ def explain(db: Session, alert: Alert) -> dict:
     related = db.scalars(select(Alert).where(Alert.organization_id == org, Alert.id != alert.id, Alert.triggered_at >= start, Alert.triggered_at <= end).order_by(Alert.triggered_at)).all()
     for r in related[:10]:
         timeline.append({"ts": r.triggered_at, "kind": "alert", "severity": r.severity, "text": f"Related alert: {r.title}"})
+        # a database/cache/endpoint that went down in the same window is a likely upstream cause
+        if r.metric in ("service_down", "monitor_down") and r.id != alert.id and alert.metric not in ("service_down", "monitor_down"):
+            ev("dependency_down", 2, f"At the same time: {r.title}")
 
     causes = []
     total = sum(score.values()) or 1

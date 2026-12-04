@@ -169,3 +169,22 @@ def test_ai_explain_uses_sdk_safely(monkeypatch):
         assert False
     except RuntimeError as e:
         assert "declined" in str(e)
+
+
+def test_explainer_links_service_outage_and_ignores_other_container_noise(db):
+    c = signup()
+    sid, cred, cid = _setup(c)
+    other = "f" * 64
+    snapshot(cred, [{"docker_id": DID, "name": "api", "state": "running", "log_driver": "json-file"},
+                    {"docker_id": other, "name": "sidecar", "state": "running", "log_driver": "json-file"}])
+    snapshot(cred, [{"docker_id": DID, "name": "api", "state": "running", "log_driver": "json-file"}])  # sidecar removed: noise
+    aid = _container_alert(c, db, cred)
+    org = db.scalar(select(Alert.organization_id).where(Alert.id == aid))
+    db.add(Alert(organization_id=org, rule_id=None, dedupe_key="x:redis", metric="service_down", severity="critical",
+                 title="redis 'cache' is down on db-1", state="triggered", triggered_at=utcnow()))
+    db.commit()
+    rep = c.get(f"/api/v1/alerts/{aid}/explain").json()
+    dep = next(x for x in rep["likely_causes"] if x["id"] == "dependency_down")
+    assert any("redis 'cache' is down" in e for e in dep["evidence"])
+    assert not any("sidecar removed" in t["text"] for t in rep["timeline"])
+    assert rep["likely_causes"][0]["id"] in ("memory", "dependency_down")

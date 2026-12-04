@@ -20,3 +20,7 @@ agent stop (HTTP 401 → exit code 3, systemd will not loop on it).
 
 Requirements: Python 3.8+, systemd, Linux. Docker log collection uses the Docker socket and the json-file or
 local logging driver.
+
+## Databases and services
+`cloudguard-agent service-add | service-remove | service-test` adds MySQL, PostgreSQL, Redis and Nginx health checks.
+See [MONITORING.md](MONITORING.md#databases-and-services-agent).

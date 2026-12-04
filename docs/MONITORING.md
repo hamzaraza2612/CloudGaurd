@@ -1,0 +1,50 @@
+# Uptime, alert channels, status page, services
+
+## Uptime monitors (Uptime → Add monitor)
+- **HTTP(S)**: method, expected status (`200-399`, `200,301`, `2xx`), optional "must contain" keyword (first 1 MB of the body),
+  interval (minimum 30 s), timeout, and how many failures in a row mark it **down**. For HTTPS, the certificate expiry
+  and issuer are recorded on every check.
+- **TCP**: `host:port` connect check (databases, SMTP, SSH…).
+- Checks run from the CloudGuard server (Celery job every 20 s, 16 in parallel). History is kept 30 days.
+- **SSRF protection**: by default only public addresses can be checked. On an internal deployment set
+  `CG_ALLOW_PRIVATE_TARGETS=true` in `.env` to monitor intranet hosts and private IPs.
+- Default alert rules: *Website or endpoint down* (critical) and *TLS certificate expiring* (warning, monitor's
+  "warn days before expiry" setting, default 14).
+
+## Alert channels (Alert channels)
+Each channel has a minimum severity and can also send "resolved" messages. Secrets are encrypted at rest (Fernet,
+key derived from `CG_SECRET_KEY`) and masked in the UI. **Send test** checks delivery; the last error is shown.
+
+| Channel | You need |
+|---|---|
+| Slack | Incoming webhook URL |
+| Telegram | Bot token from @BotFather, and the chat/group id the bot is in |
+| WhatsApp | Meta WhatsApp Business **Cloud API**: access token, phone number id, recipient numbers (`+92…`, comma separated). For recipients who have not messaged your number in the last 24 h, Meta only delivers **approved templates**: create one with a single body parameter and set its name and language. |
+| Webhook | Any HTTPS URL. JSON body; header `x-cloudguard-signature: sha256=<hex HMAC of body with the signing secret>`. The secret is generated and shown once if you leave it empty. |
+
+Delivery happens after the alert is committed; a failing channel never blocks alerting or other channels.
+
+## Public status page
+Uptime → *Public status page*: choose an address (`/status/<slug>`), title and description. It lists monitors marked
+"show on status page" with current state, 30 daily uptime bars and incidents of the last 14 days. It never shows URLs,
+hosts or error messages.
+
+## Databases and services (agent)
+On a monitored server:
+```bash
+sudo cloudguard-agent service-add postgres --name main --host 127.0.0.1 --port 5432 --user cloudguard --password-file /etc/cloudguard/pg.pass
+sudo cloudguard-agent service-add mysql --name shop --host 127.0.0.1 --user cloudguard --password-file /etc/cloudguard/mysql.pass
+sudo cloudguard-agent service-add redis --name cache --host 127.0.0.1 --port 6379 [--password-file /etc/cloudguard/redis.pass]
+sudo cloudguard-agent service-add nginx --name edge --url http://127.0.0.1/nginx_status
+sudo cloudguard-agent service-test
+sudo systemctl restart cloudguard-agent
+```
+Use a read-only monitoring user (PostgreSQL: `pg_monitor` role; MySQL: `PROCESS, REPLICATION CLIENT`). MySQL and
+PostgreSQL checks use the `mysql`/`psql` client on the host; Redis and Nginx need nothing extra. Nginx needs
+`stub_status` enabled. Credentials stay in `/etc/cloudguard/agent.json` (mode 600) and are never sent to CloudGuard.
+Metrics (connections vs max, queries/commits per second, cache hit %, slow queries, longest query, memory, ops/s…)
+show on the server page; the *Database or service down* rule alerts after 60 s of failed checks.
+
+## Container events
+Every agent snapshot is compared with the last one: started, stopped (with exit code; 137 = killed, usually OOM),
+restarted, removed. Shown on the server page and used by the incident explainer.

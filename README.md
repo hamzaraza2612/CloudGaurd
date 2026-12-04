@@ -1,8 +1,12 @@
 # CloudGuard
 
-Self-hostable, multi-tenant monitoring for Linux servers and Docker containers:
-server health metrics, container inventory, **container log collection with strict 7-day retention**,
-alerts with email notifications, team roles, and subscription plans.
+Self-hostable, multi-tenant monitoring for Linux servers, Docker containers and applications:
+server health metrics, container inventory and events, **container log collection with strict 7-day retention** and
+cross-container log search, uptime and TLS checks with a public status page, MySQL/PostgreSQL/Redis/Nginx health,
+OpenTelemetry APM (traces, slow queries, errors inbox), an **incident explainer** (rules plus optional AI summary),
+alerts to email, Slack, Telegram, WhatsApp and webhooks, team roles, and subscription plans.
+
+See [docs/MONITORING.md](docs/MONITORING.md) and [docs/APM.md](docs/APM.md) for the monitoring, APM and explainer features.
 
 | Component | Tech | Path |
 |---|---|---|
