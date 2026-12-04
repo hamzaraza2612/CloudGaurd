@@ -55,6 +55,7 @@ services:
   migrate:
     build: { context: ., dockerfile: apps/api/Dockerfile }
     image: cloudguard-api:latest
+    pull_policy: build
     command: ["alembic", "upgrade", "head"]
     environment: *api-env
     healthcheck: { disable: true }
@@ -65,6 +66,7 @@ services:
 
   api:
     image: cloudguard-api:latest
+    pull_policy: never  # built by the migrate service
     restart: unless-stopped
     environment: *api-env
     volumes: [logstore:/var/lib/cloudguard/logs]
@@ -76,6 +78,7 @@ services:
 
   worker:
     image: cloudguard-api:latest
+    pull_policy: never  # built by the migrate service
     restart: unless-stopped
     command: ["celery", "-A", "cloudguard.worker", "worker", "-l", "info", "--concurrency", "2"]
     environment: *api-env
@@ -89,6 +92,7 @@ services:
 
   scheduler:
     image: cloudguard-api:latest
+    pull_policy: never  # built by the migrate service
     restart: unless-stopped
     command: ["celery", "-A", "cloudguard.worker", "beat", "-l", "info", "-s", "/tmp/celerybeat-schedule"]
     environment: *api-env
@@ -102,6 +106,7 @@ services:
   web:
     build: { context: apps/web, args: { API_INTERNAL_URL: "http://api:8000" } }
     image: cloudguard-web:latest
+    pull_policy: build
     restart: unless-stopped
     depends_on: [api]
     networks: [edge]
