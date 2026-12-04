@@ -260,3 +260,14 @@ def install_ps1():
 @router.get("/cloudguard-agent.ps1", response_class=PlainTextResponse)
 def agent_ps1():
     return PlainTextResponse((AGENT_DIR / "windows" / "cloudguard-agent.ps1").read_text(), media_type="text/plain")
+
+
+@router.get("/kubernetes.yaml", response_class=PlainTextResponse)
+def kubernetes_manifest(cluster: str = "kubernetes"):
+    """Cluster agent manifest with this server's URL filled in; the enrollment token is substituted by the install command."""
+    import re as _re
+
+    name = cluster if _re.fullmatch(r"[A-Za-z0-9._-]{1,63}", cluster) else "kubernetes"
+    text = (AGENT_DIR / "kubernetes" / "cloudguard-agent.yaml").read_text()
+    return PlainTextResponse(text.replace("CLOUDGUARD_URL_HERE", get_settings().agent_url.rstrip("/")).replace("CLOUDGUARD_CLUSTER_NAME_HERE", name),
+                             media_type="text/yaml")

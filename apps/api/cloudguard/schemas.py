@@ -189,7 +189,7 @@ class MetricsBatchIn(Strict):
 
 class ServiceSampleIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    kind: Literal["mysql", "postgres", "redis", "nginx", "windows_service", "iis", "mssql"]
+    kind: Literal["mysql", "postgres", "redis", "nginx", "windows_service", "iis", "mssql", "k8s_node"]
     name: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.:@/ -]+$")
     ts: datetime | None = None
     ok: bool
@@ -279,7 +279,15 @@ class CompleteUploadIn(Strict):
 
 
 # ---------- alerts ----------
-AlertMetric = Literal["server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy", "monitor_down", "ssl_expiry", "service_down", "apm_error_rate", "apm_p95_ms"]
+AlertMetric = Literal["server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy", "monitor_down", "ssl_expiry", "service_down",
+                      "apm_error_rate", "apm_p95_ms", "anomaly", "slo_burn"]
+
+
+class AlertParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_metric: Literal["cpu_percent", "mem_percent", "apm_p95_ms", "apm_error_rate", "apm_throughput"] | None = None
+    sensitivity: Literal["low", "medium", "high"] = "medium"
+    slo_id: uuid.UUID | None = None
 THRESHOLD_METRICS = ("cpu_percent", "mem_percent", "disk_percent", "apm_error_rate", "apm_p95_ms")
 PERCENT_METRICS = ("cpu_percent", "mem_percent", "disk_percent", "apm_error_rate")
 
@@ -292,6 +300,7 @@ class AlertRuleIn(Strict):
     severity: Literal["info", "warning", "critical"] = "warning"
     server_id: uuid.UUID | None = None
     service: str | None = Field(default=None, max_length=120)
+    params: AlertParams | None = None
     enabled: bool = True
     notify_email: bool = True
 
@@ -303,6 +312,7 @@ class AlertRulePatch(Strict):
     severity: Literal["info", "warning", "critical"] | None = None
     enabled: bool | None = None
     notify_email: bool | None = None
+    params: AlertParams | None = None
 
 
 class CheckoutIn(Strict):

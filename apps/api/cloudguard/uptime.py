@@ -1,5 +1,6 @@
 """Uptime checks run by the platform: HTTP(S) with keyword and TLS-expiry, and TCP connect."""
 
+import re
 import socket
 import ssl
 import time
@@ -117,7 +118,92 @@ def check_tcp(m: Monitor) -> Result:
         return Result(False, error=f"connection failed: {exc}"[:300])
 
 
+VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]{0,40})\s*\}\}")
+MAX_STEPS = 10
+
+
+def _subst(text: str | None, env: dict) -> str | None:
+    return None if text is None else VAR_RE.sub(lambda mt: str(env.get(mt.group(1), "")), text)
+
+
+def _json_path(data, path: str):
+    """Tiny JSON path: a.b.0.c"""
+    cur = data
+    for part in path.split("."):
+        if isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        elif isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def check_multistep(m: Monitor) -> Result:
+    """Scripted API check: requests run in order, each can assert status/text and extract values ({{name}}) for later steps.
+
+    A step: {"name", "method", "url", "headers": {}, "body", "expect_status": "200-299", "expect_text", "extract": {"var": "json:a.b" | "regex:..." | "header:X"}}
+    """
+    steps = (m.steps or [])[:MAX_STEPS]
+    if not steps:
+        return Result(False, error="no steps configured")
+    env: dict[str, str] = {}
+    t0 = time.perf_counter()
+    last_status = None
+    first_url = None
+    try:
+        with httpx.Client(timeout=m.timeout_seconds, follow_redirects=True, max_redirects=5, headers={"user-agent": USER_AGENT}) as c:
+            for i, st in enumerate(steps, 1):
+                label = st.get("name") or f"step {i}"
+                url = _subst(st.get("url"), env) or ""
+                first_url = first_url or url
+                try:
+                    netsafe.check_url(url)
+                except netsafe.UnsafeTarget as exc:
+                    return Result(False, error=f"{label}: {exc}"[:500])
+                headers = {k: _subst(str(v), env) for k, v in (st.get("headers") or {}).items()}
+                body = _subst(st.get("body"), env)
+                r = c.request(st.get("method") or "GET", url, headers=headers, content=body.encode() if body else None)
+                last_status = r.status_code
+                text = r.text[:MAX_BODY]
+                if not status_matches(r.status_code, st.get("expect_status") or "200-399"):
+                    return Result(False, status_code=r.status_code, response_ms=round((time.perf_counter() - t0) * 1000, 1),
+                                  error=f"{label}: unexpected status {r.status_code}")
+                if st.get("expect_text") and _subst(st["expect_text"], env) not in text:
+                    return Result(False, status_code=r.status_code, response_ms=round((time.perf_counter() - t0) * 1000, 1),
+                                  error=f"{label}: text '{st['expect_text'][:40]}' not found")
+                for var, spec in (st.get("extract") or {}).items():
+                    val = None
+                    if spec.startswith("json:"):
+                        try:
+                            val = _json_path(r.json(), spec[5:])
+                        except ValueError:
+                            val = None
+                    elif spec.startswith("regex:"):
+                        mt = re.search(spec[6:], text)
+                        val = (mt.group(1) if mt.groups() else mt.group(0)) if mt else None
+                    elif spec.startswith("header:"):
+                        val = r.headers.get(spec[7:])
+                    if val is None:
+                        return Result(False, status_code=r.status_code, error=f"{label}: could not extract '{var}'")
+                    env[var] = str(val)[:2000]
+    except httpx.TimeoutException:
+        return Result(False, status_code=last_status, error=f"timed out after {m.timeout_seconds}s")
+    except httpx.HTTPError as exc:
+        return Result(False, status_code=last_status, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+    res = Result(True, status_code=last_status, response_ms=round((time.perf_counter() - t0) * 1000, 1))
+    u = urlsplit(first_url or "")
+    if u.scheme == "https" and u.hostname:
+        try:
+            res.ssl_expires_at, res.ssl_issuer = tls_certificate(u.hostname, u.port or 443, m.timeout_seconds)
+        except (OSError, ssl.SSLError, ValueError):
+            pass
+    return res
+
+
 def run_check(m: Monitor) -> Result:
+    if m.kind == "multistep":
+        return check_multistep(m)
     return check_tcp(m) if m.kind == "tcp" else check_http(m)
 
 

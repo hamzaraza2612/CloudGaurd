@@ -7,10 +7,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import channels, emailer
+from . import channels, emailer, insights
 from .config import get_settings
 from .db import utcnow
-from .models import Alert, AlertEvent, AlertRule, Container, Monitor, OrganizationMember, Server, ServerMetric, ServiceInstance, ServiceSample, Span, User
+from .models import Alert, AlertEvent, AlertRule, Slo, Container, Monitor, OrganizationMember, Server, ServerMetric, ServiceInstance, ServiceSample, Span, User
 
 log = logging.getLogger("cloudguard.alerts")
 METRIC_COL = {"cpu_percent": ServerMetric.cpu_percent, "mem_percent": ServerMetric.mem_percent, "disk_percent": ServerMetric.disk_percent_max}
@@ -87,6 +87,10 @@ def evaluate(db: Session) -> dict:
             counts["triggered"] += _eval_monitors(db, rule, now)
         elif rule.metric in ("apm_error_rate", "apm_p95_ms"):
             counts["triggered"] += _eval_apm(db, rule, now)
+        elif rule.metric == "anomaly":
+            counts["triggered"] += _eval_anomaly(db, rule, now)
+        elif rule.metric == "slo_burn":
+            counts["triggered"] += _eval_slo(db, rule, now)
         counts["resolved_checks"] += 1
     db.commit()
     channels.flush(db)
@@ -193,6 +197,64 @@ def _eval_apm(db: Session, rule: AlertRule, now) -> int:
         else:
             _auto_resolve(db, key, round(val, 1))
     return n
+
+
+ANOMALY_LABEL = {"cpu_percent": ("CPU", "%"), "mem_percent": ("Memory", "%"), "apm_p95_ms": ("p95 latency", " ms"),
+                 "apm_error_rate": ("Error rate", "%"), "apm_throughput": ("Throughput", " rpm")}
+
+
+def _eval_anomaly(db: Session, rule: AlertRule, now) -> int:
+    """Value over the last `duration` compared with the usual value for this hour of day (mean + k standard deviations)."""
+    p = rule.params or {}
+    metric, sens = p.get("base_metric"), p.get("sensitivity", "medium")
+    if metric not in insights.ANOMALY_METRICS:
+        return 0
+    window = max(rule.duration_seconds, 600)
+    n = 0
+    if metric in ("cpu_percent", "mem_percent"):
+        q = select(Server).where(Server.organization_id == rule.organization_id, Server.status == "active")
+        if rule.server_id:
+            q = q.where(Server.id == rule.server_id)
+        targets = [(srv.id, srv.name, srv.id) for srv in db.scalars(q)]
+    else:
+        names = [rule.service] if rule.service else db.scalars(select(Span.service).where(
+            Span.organization_id == rule.organization_id, Span.is_root.is_(True), Span.start_ts >= now - timedelta(seconds=window)).distinct()).all()
+        targets = [(name, name, None) for name in names]
+    label, unit = ANOMALY_LABEL[metric]
+    for target, name, server_id in targets:
+        key = f"{rule.id}:{target}"
+        value, samples = insights.current_value(db, metric, rule.organization_id, target, window, now)
+        if value is None or (metric.startswith("apm_") and metric != "apm_throughput" and samples < APM_MIN_REQUESTS):
+            continue
+        b = insights.baseline(db, metric, rule.organization_id, target, now)
+        if b is None:
+            continue
+        bad, z = insights.is_anomalous(value, b, sens, metric)
+        if bad:
+            word = "unusually low" if z < 0 else "unusually high"
+            title = f"{label} {word} on {name}: {value:.1f}{unit} (usually {b['mean']:.1f}{unit} at this hour)"
+            n += bool(_trigger(db, rule, key, title, server_id, round(value, 2), service=None if server_id else name))
+        elif abs(value - b["mean"]) <= 1.5 * b["std"]:  # back to normal (hysteresis avoids flapping)
+            _auto_resolve(db, key, round(value, 2))
+    return n
+
+
+def _eval_slo(db: Session, rule: AlertRule, now) -> int:
+    """Multi-window burn rate: alert when both the last hour and the last 5 minutes burn faster than the threshold (default 14.4x)."""
+    slo_id = (rule.params or {}).get("slo_id")
+    slo = db.scalar(select(Slo).where(Slo.id == slo_id, Slo.organization_id == rule.organization_id)) if slo_id else None
+    if slo is None:
+        return 0
+    key = f"{rule.id}:{slo.id}"
+    limit = rule.threshold or 14.4
+    long_, short = insights.burn_rate(db, slo, 1, now), insights.burn_rate(db, slo, 5 / 60, now)
+    if long_ is None:
+        return 0
+    if long_ >= limit and (short is None or short >= limit):
+        return int(bool(_trigger(db, rule, key, f"SLO '{slo.name}' is burning its error budget {long_:g}x too fast", None, long_, service=slo.service)))
+    if long_ < limit / 2:
+        _auto_resolve(db, key, long_)
+    return 0
 
 
 DEFAULT_RULES = [

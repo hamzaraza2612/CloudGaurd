@@ -213,6 +213,7 @@ def metrics(server_id: uuid.UUID, range: Literal["1h", "6h", "24h", "7d"] = "6h"
 def container_out(c: Container) -> dict:
     return {
         "id": str(c.id), "server_id": str(c.server_id), "docker_id": c.docker_id, "short_id": c.docker_id[:12], "name": c.name, "image": c.image,
+        "kind": c.kind, "namespace": c.namespace,
         "state": "removed" if c.removed_at else c.state, "status": c.status, "created_at": c.docker_created_at, "started_at": c.started_at,
         "finished_at": c.finished_at, "restart_count": c.restart_count, "exit_code": c.exit_code, "log_driver": c.log_driver,
         "log_supported": c.log_supported, "labels": c.labels or {}, "first_seen_at": c.first_seen_at, "last_seen_at": c.last_seen_at, "removed_at": c.removed_at,

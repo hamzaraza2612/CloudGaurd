@@ -255,3 +255,28 @@ def test_container_events_recorded():
     snapshot(cred, [])
     ev = [e["event"] for e in c.get(f"/api/v1/servers/{sid}/events").json()["items"]]
     assert sorted(ev) == ["removed", "restarted", "started", "stopped"]
+
+
+def test_multistep_monitor_extracts_and_chains(target):
+    c = signup()
+    target.body = b'{"token": "abc123", "items": [{"id": 7}]}'
+    steps = [
+        {"name": "login", "method": "POST", "url": target.url + "/login", "body": '{"u":"x"}', "expect_status": "200"},
+        {"name": "list", "url": target.url + "/items", "expect_text": "items", "extract": {"tok": "json:token", "first": "json:items.0.id"}},
+        {"name": "detail", "url": target.url + "/items/{{first}}?t={{tok}}", "headers": {"authorization": "Bearer {{tok}}"}},
+    ]
+    r = c.post("/api/v1/monitors", json={"name": "Checkout flow", "kind": "multistep", "target": "flow", "steps": steps})
+    assert r.status_code == 201, r.text
+    m = r.json()
+    assert m["target"] == target.url + "/login" and len(m["steps"]) == 3
+    res = c.post(f"/api/v1/monitors/{m['id']}/check").json()
+    assert res["ok"], res
+    assert target.posts and target.posts[0][0] == "/login"
+    # failing step names itself
+    bad = [*steps[:2], {"name": "detail", "url": target.url + "/x", "expect_text": "nope"}]
+    assert c.patch(f"/api/v1/monitors/{m['id']}", json={"steps": bad}).status_code == 200
+    res = c.post(f"/api/v1/monitors/{m['id']}/check").json()
+    assert not res["ok"] and res["error"].startswith("detail:")
+    # variables are not allowed in the host
+    r = c.post("/api/v1/monitors", json={"name": "x", "kind": "multistep", "target": "x", "steps": [{"url": "https://{{h}}/a"}]})
+    assert r.status_code == 422

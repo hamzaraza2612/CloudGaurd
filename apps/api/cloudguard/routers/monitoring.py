@@ -27,9 +27,36 @@ MAX_MONITORS = 500
 # ------------------------------------------------------------------ monitors
 
 
+class StepIn(Strict):
+    name: str | None = Field(default=None, max_length=80)
+    method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] = "GET"
+    url: str = Field(min_length=8, max_length=2000)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=20)
+    body: str | None = Field(default=None, max_length=20000)
+    expect_status: str = Field(default="200-399", max_length=32, pattern=r"^[0-9x,\- ]+$")
+    expect_text: str | None = Field(default=None, max_length=200)
+    extract: dict[str, str] = Field(default_factory=dict, max_length=10)
+
+    @model_validator(mode="after")
+    def _check(self):
+        u = urlsplit(uptime.VAR_RE.sub("x", self.url))
+        if u.scheme not in ("http", "https") or not u.hostname or "{{" in self.url.split("//", 1)[-1].split("/", 1)[0]:
+            raise ValueError("Each step needs a full http(s) URL; variables are allowed in the path and query, not the host")
+        for var, spec in self.extract.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", var) or not spec.startswith(("json:", "regex:", "header:")):
+                raise ValueError("extract maps a variable name to json:path, regex:pattern or header:Name")
+            if spec.startswith("regex:"):
+                try:
+                    re.compile(spec[6:])
+                except re.error as exc:
+                    raise ValueError(f"invalid regex for {var}: {exc}")
+        return self
+
+
 class MonitorIn(Strict):
     name: str = Field(min_length=1, max_length=120)
-    kind: Literal["http", "tcp"] = "http"
+    kind: Literal["http", "tcp", "multistep"] = "http"
+    steps: list[StepIn] | None = Field(default=None, max_length=10)
     target: str = Field(min_length=3, max_length=2000)
     method: Literal["GET", "HEAD", "POST"] = "GET"
     expected_status: str = Field(default="200-399", max_length=32, pattern=r"^[0-9x,\- ]+$")
@@ -43,6 +70,11 @@ class MonitorIn(Strict):
 
     @model_validator(mode="after")
     def _target(self):
+        if self.kind == "multistep":
+            if not self.steps:
+                raise ValueError("Multi-step checks need at least one step")
+            return self
+        self.steps = None
         if self.kind == "http":
             u = urlsplit(self.target)
             if u.scheme not in ("http", "https") or not u.hostname:
@@ -58,6 +90,7 @@ class MonitorIn(Strict):
 
 class MonitorPatch(Strict):
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    steps: list[StepIn] | None = Field(default=None, max_length=10)
     target: str | None = Field(default=None, min_length=3, max_length=2000)
     method: Literal["GET", "HEAD", "POST"] | None = None
     expected_status: str | None = Field(default=None, max_length=32, pattern=r"^[0-9x,\- ]+$")
@@ -72,7 +105,7 @@ class MonitorPatch(Strict):
 
 def monitor_out(m: Monitor, db: Session | None = None) -> dict:
     d = {k: getattr(m, k) for k in ("name", "kind", "target", "method", "expected_status", "keyword", "interval_seconds", "timeout_seconds",
-                                     "failure_threshold", "ssl_expiry_days", "enabled", "public", "state", "consecutive_failures", "last_checked_at",
+                                     "failure_threshold", "ssl_expiry_days", "enabled", "public", "steps", "state", "consecutive_failures", "last_checked_at",
                                      "state_changed_at", "last_response_ms", "last_status_code", "last_error", "ssl_expires_at", "ssl_issuer", "created_at")}
     d["id"] = str(m.id)
     if not m.enabled:
@@ -107,6 +140,8 @@ def create_monitor(body: MonitorIn, request: Request, ctx: OrgCtx = Depends(requ
         raise HTTPException(status_code=400, detail="Monitor limit reached")
     data = body.model_dump()
     data["interval_seconds"] = _min_interval(data["interval_seconds"])
+    if body.kind == "multistep":
+        data["target"] = body.steps[0].url[:2000]
     m = Monitor(organization_id=ctx.org_id, **data)
     db.add(m)
     db.flush()
@@ -128,7 +163,9 @@ def patch_monitor(monitor_id: uuid.UUID, body: MonitorPatch, request: Request, c
         changes["interval_seconds"] = _min_interval(changes["interval_seconds"])
     merged = MonitorIn(**{**{k: getattr(m, k) for k in MonitorIn.model_fields}, **changes})  # re-validate target/kind
     for k in changes:
-        setattr(m, k, getattr(merged, k))
+        setattr(m, k, getattr(merged, k) if k != "steps" else ([st.model_dump() for st in merged.steps] if merged.steps else None))
+    if m.kind == "multistep" and m.steps:
+        m.target = m.steps[0]["url"][:2000]
     if changes.get("enabled") is True or "target" in changes:
         m.next_check_at, m.consecutive_failures = None, 0
         if "target" in changes:

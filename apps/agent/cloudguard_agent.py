@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import gzip
 import hashlib
@@ -22,6 +23,7 @@ import logging
 import os
 import platform
 import random
+import re
 import shutil
 import socket
 import ssl
@@ -976,6 +978,189 @@ class Agent:
             time.sleep(1)
 
 
+# ---------------------------------------------------------------- Kubernetes (cluster mode)
+
+SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+CRED_SECRET = "cloudguard-agent-credential"
+
+
+def parse_quantity(q) -> float:
+    """Kubernetes quantity -> number (CPU in cores, memory in bytes)."""
+    if q is None:
+        return 0.0
+    q = str(q)
+    units = {"n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}
+    for u in sorted(units, key=len, reverse=True):
+        if q.endswith(u):
+            try:
+                return float(q[: -len(u)]) * units[u]
+            except ValueError:
+                return 0.0
+    try:
+        return float(q)
+    except ValueError:
+        return 0.0
+
+
+class Kube:
+    """Read-only client for the in-cluster API (service account token + cluster CA)."""
+
+    def __init__(self):
+        host, port = os.environ.get("KUBERNETES_SERVICE_HOST"), os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        if not host:
+            raise SystemExit("Not running inside Kubernetes (KUBERNETES_SERVICE_HOST is not set)")
+        self.base = f"https://{host}:{port}"
+        self.ctx = ssl.create_default_context(cafile=os.path.join(SA_DIR, "ca.crt"))
+        with open(os.path.join(SA_DIR, "namespace")) as f:
+            self.namespace = f.read().strip()
+
+    def _token(self) -> str:
+        with open(os.path.join(SA_DIR, "token")) as f:  # re-read: projected tokens rotate
+            return f.read().strip()
+
+    def req(self, method: str, path: str, body=None, ctype="application/json"):
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(self.base + path, data=data, method=method,
+                                   headers={"authorization": f"Bearer {self._token()}", "accept": "application/json", "content-type": ctype})
+        with urllib.request.urlopen(r, timeout=20, context=self.ctx) as resp:
+            return json.loads(resp.read() or b"{}")
+
+    def get(self, path: str):
+        return self.req("GET", path)
+
+
+class KubeAgent:
+    """Reports a whole cluster as one CloudGuard server: nodes (as services), pods (as containers) and their usage from metrics-server."""
+
+    def __init__(self, cfg: dict, kube: Kube):
+        self.cfg, self.kube = cfg, kube
+        self.api = Api(cfg["api_url"], cfg["credential"], cfg.get("ca_file"))
+        self.interval = int(cfg.get("interval_seconds") or 30)
+        self.cluster = cfg.get("cluster_name") or "kubernetes"
+
+    def host(self) -> dict:
+        ver = {}
+        try:
+            ver = self.kube.get("/version")
+        except Exception:
+            pass
+        return {"hostname": self.cluster[:255], "os_name": "Kubernetes", "os_version": str(ver.get("gitVersion", ""))[:120], "kernel": None,
+                "arch": str(ver.get("platform", ""))[:32] or None, "agent_version": VERSION, "platform": "kubernetes", "ip_addresses": []}
+
+    def metrics_api(self, path: str) -> list:
+        try:
+            return self.kube.get(f"/apis/metrics.k8s.io/v1beta1/{path}").get("items", [])
+        except Exception:
+            return []  # metrics-server not installed: inventory still works
+
+    def collect(self) -> tuple[dict, list[dict], list[dict], list[dict]]:
+        now = utcnow().isoformat()
+        nodes = self.kube.get("/api/v1/nodes").get("items", [])
+        pods = self.kube.get("/api/v1/pods?limit=2000").get("items", [])
+        nm = {n["metadata"]["name"]: n for n in self.metrics_api("nodes")}
+        pm = {(p["metadata"]["namespace"], p["metadata"]["name"]): p for p in self.metrics_api("pods")}
+        cap_cpu = cap_mem = use_cpu = use_mem = 0.0
+        services, per_node_pods = [], {}
+        for p in pods:
+            per_node_pods[p.get("spec", {}).get("nodeName")] = per_node_pods.get(p.get("spec", {}).get("nodeName"), 0) + 1
+        for n in nodes:
+            name = n["metadata"]["name"]
+            alloc = n.get("status", {}).get("allocatable", {})
+            cpu_c, mem_c = parse_quantity(alloc.get("cpu")), parse_quantity(alloc.get("memory"))
+            usage = nm.get(name, {}).get("usage", {})
+            cpu_u, mem_u = parse_quantity(usage.get("cpu")), parse_quantity(usage.get("memory"))
+            cap_cpu, cap_mem, use_cpu, use_mem = cap_cpu + cpu_c, cap_mem + mem_c, use_cpu + cpu_u, use_mem + mem_u
+            ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in n.get("status", {}).get("conditions", []))
+            pressure = [c["type"] for c in n.get("status", {}).get("conditions", []) if c.get("type", "").endswith("Pressure") and c.get("status") == "True"]
+            data = {"cpu_cores": round(cpu_c, 2), "memory_bytes": int(mem_c), "pods": per_node_pods.get(name, 0),
+                    "kubelet": n.get("status", {}).get("nodeInfo", {}).get("kubeletVersion"), "unschedulable": bool(n.get("spec", {}).get("unschedulable"))}
+            if usage:
+                data["cpu_percent"] = round(100 * cpu_u / cpu_c, 1) if cpu_c else None
+                data["mem_percent"] = round(100 * mem_u / mem_c, 1) if mem_c else None
+            services.append({"kind": "k8s_node", "name": name[:120], "ts": now, "ok": ready and not pressure,
+                             "error": None if ready and not pressure else ("NotReady" if not ready else ", ".join(pressure)), "data": data})
+        sample = {"ts": now, "procs_total": len(pods)}
+        if nm and cap_cpu:
+            sample.update(cpu_percent=round(min(100.0, 100 * use_cpu / cap_cpu), 1), mem_total=int(cap_mem), mem_used=int(use_mem),
+                          mem_available=int(max(0, cap_mem - use_mem)), mem_percent=round(min(100.0, 100 * use_mem / cap_mem), 1) if cap_mem else None)
+        containers, stats = [], []
+        for p in pods[:1000]:
+            md, spec, st = p.get("metadata", {}), p.get("spec", {}), p.get("status", {})
+            cs = st.get("containerStatuses") or []
+            restarts = sum(c.get("restartCount", 0) for c in cs)
+            waiting = [c["state"]["waiting"].get("reason", "") for c in cs if c.get("state", {}).get("waiting")]
+            terminated = [c["state"]["terminated"] for c in cs if c.get("state", {}).get("terminated")]
+            phase = st.get("phase", "Unknown")
+            state = {"Running": "running", "Pending": "created", "Succeeded": "exited", "Failed": "dead"}.get(phase, "unknown")
+            if any(w in ("CrashLoopBackOff", "Error", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError") for w in waiting):
+                state = "restarting"
+            uid = md.get("uid", "").replace("-", "")
+            if not re.fullmatch(r"[a-f0-9]{12,64}", uid):
+                continue
+            images = [c.get("image", "") for c in spec.get("containers", [])]
+            containers.append({
+                "docker_id": uid, "kind": "pod", "namespace": md.get("namespace"), "name": md.get("name", "")[:255], "image": ", ".join(images)[:500],
+                "state": state, "status": (f"{phase} " + " ".join(waiting)).strip()[:255], "created_at": md.get("creationTimestamp"),
+                "started_at": st.get("startTime"), "restart_count": restarts, "exit_code": terminated[-1].get("exitCode") if terminated else None,
+                "log_driver": "kubernetes", "labels": {k: str(v)[:200] for k, v in list((md.get("labels") or {}).items())[:30]},
+            })
+            usage = pm.get((md.get("namespace"), md.get("name")))
+            if usage:
+                cpu = sum(parse_quantity(c.get("usage", {}).get("cpu")) for c in usage.get("containers", []))
+                mem = sum(parse_quantity(c.get("usage", {}).get("memory")) for c in usage.get("containers", []))
+                lim = sum(parse_quantity((c.get("resources", {}).get("limits") or {}).get("memory")) for c in spec.get("containers", []))
+                stats.append({"docker_id": uid, "ts": now, "cpu_percent": round(cpu * 100, 2), "mem_used": int(mem), "mem_limit": int(lim) or None})
+        return sample, services[:50], containers, stats
+
+    def run(self) -> None:
+        log.info("kubernetes cluster agent started", extra={"version": VERSION, "api": self.cfg["api_url"]})
+        while True:
+            t0 = time.monotonic()
+            try:
+                r = self.api.call("POST", "/api/v1/agent/heartbeat", {**self.host(), "queue_size": 0, "docker_available": True, "docker_version": "kubernetes"})
+                self.interval = int(r.get("config", {}).get("interval_seconds") or self.interval)
+                sample, services, containers, stats = self.collect()
+                self.api.call("POST", "/api/v1/agent/metrics", {"samples": [sample]})
+                if services:
+                    self.api.call("POST", "/api/v1/agent/services", {"services": services})
+                self.api.call("POST", "/api/v1/agent/containers/snapshot",
+                              {"docker_available": True, "docker_version": "kubernetes", "containers": containers, "stats": stats})
+            except ApiError as e:
+                log.warning("api call failed", extra={"error": str(e)})
+                if e.status == 401:
+                    raise SystemExit("credential rejected: the server was revoked or deleted in CloudGuard")
+            except (OSError, ValueError, KeyError) as e:
+                log.warning("collection failed", extra={"error": f"{type(e).__name__}: {e}"[:300]})
+            time.sleep(max(5.0, self.interval - (time.monotonic() - t0)))
+
+
+def cmd_kubernetes(args) -> None:
+    """Cluster mode: enroll once, keep the credential in a Secret (so restarts and reschedules keep the same server), then report."""
+    kube = Kube()
+    url = os.environ.get("CLOUDGUARD_URL") or args.url
+    ca = os.environ.get("CLOUDGUARD_CA_FILE") or args.ca_file
+    if ca and not os.path.exists(ca):
+        ca = None
+    if not url:
+        raise SystemExit("CLOUDGUARD_URL is required")
+    path = f"/api/v1/namespaces/{kube.namespace}/secrets/{CRED_SECRET}"
+    sec = kube.get(path)
+    cred = base64.b64decode((sec.get("data") or {}).get("credential", "")).decode() if (sec.get("data") or {}).get("credential") else ""
+    if not cred:
+        token = os.environ.get("CLOUDGUARD_TOKEN", "")
+        if not token.startswith("cge_"):
+            raise SystemExit("No stored credential and CLOUDGUARD_TOKEN is not an enrollment token (cge_...)")
+        agent = KubeAgent({"api_url": url, "credential": None, "ca_file": ca, "cluster_name": os.environ.get("CLOUDGUARD_CLUSTER_NAME")}, kube)
+        try:
+            r = Api(url, None, ca).call("POST", "/api/v1/agent/enroll", {**agent.host(), "token": token})
+        except ApiError as e:
+            raise SystemExit(f"Enrollment failed: {e.detail or e.status}")
+        cred = r["credential"]
+        kube.req("PATCH", path, {"data": {"credential": base64.b64encode(cred.encode()).decode()}}, ctype="application/merge-patch+json")
+        log.info("enrolled cluster", extra={"server_id": r["server_id"]})
+    KubeAgent({"api_url": url, "credential": cred, "ca_file": ca, "cluster_name": os.environ.get("CLOUDGUARD_CLUSTER_NAME")}, kube).run()
+
+
 def load_config() -> dict:
     with open(CONFIG_PATH) as f:
         return json.load(f)
@@ -1065,6 +1250,9 @@ def main(argv=None) -> None:
     r.add_argument("name")
     sp.add_parser("service-test")
     sp.add_parser("version")
+    k = sp.add_parser("kubernetes", help="cluster mode, run inside Kubernetes (see kubernetes.yaml)")
+    k.add_argument("--url")
+    k.add_argument("--ca-file")
     args = ap.parse_args(argv)
     h = logging.StreamHandler(sys.stdout)
     h.setFormatter(JsonLog())
@@ -1082,6 +1270,8 @@ def main(argv=None) -> None:
         cmd_service_remove(args)
     elif args.cmd == "service-test":
         cmd_service_test(args)
+    elif args.cmd == "kubernetes":
+        cmd_kubernetes(args)
     else:
         print(VERSION)
 

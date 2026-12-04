@@ -1,5 +1,6 @@
 """APM: ingest keys, the OTLP/HTTP trace receiver, and the services / traces / errors read API."""
 
+import re
 import uuid
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,8 @@ WINDOWS = (15, 60, 180, 360, 720, 1440, 4320, 10080)
 
 class IngestKeyIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    kind: Literal["server", "browser"] = "server"
+    allowed_origins: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ErrorPatch(BaseModel):
@@ -48,7 +51,8 @@ class DeploymentIn(BaseModel):
 
 
 def _key_out(k: IngestKey) -> dict:
-    return {"id": str(k.id), "name": k.name, "prefix": k.prefix, "created_at": k.created_at, "last_used_at": k.last_used_at, "revoked": k.revoked_at is not None}
+    return {"id": str(k.id), "name": k.name, "prefix": k.prefix, "kind": k.kind, "allowed_origins": k.allowed_origins or [], "created_at": k.created_at,
+            "last_used_at": k.last_used_at, "revoked": k.revoked_at is not None}
 
 
 @router.get("/api/v1/ingest-keys")
@@ -64,8 +68,16 @@ def create_key(body: IngestKeyIn, request: Request, ctx: OrgCtx = Depends(requir
     ratelimit.enforce(request, "ingest-key", 20, str(ctx.org_id))
     if db.scalar(select(func.count()).select_from(IngestKey).where(IngestKey.organization_id == ctx.org_id, IngestKey.revoked_at.is_(None))) >= 50:
         raise HTTPException(status_code=400, detail="Too many active ingest keys. Revoke unused keys first.")
-    raw = new_token("cgk_")
-    k = IngestKey(organization_id=ctx.org_id, name=body.name.strip(), prefix=raw[:12], key_hash=token_hash(raw), created_by=ctx.user.id)
+    origins = []
+    for o in body.allowed_origins:
+        o = o.strip().lower().rstrip("/")
+        if not re.fullmatch(r"(https?://)?(\*\.)?[a-z0-9.-]+(:\d+)?", o):
+            raise HTTPException(status_code=422, detail=f"Invalid origin '{o}' (use https://shop.example.com or *.example.com)")
+        origins.append(o)
+    # Browser keys are embedded in web pages, so they are public and can only write RUM events.
+    raw = new_token("cgb_" if body.kind == "browser" else "cgk_")
+    k = IngestKey(organization_id=ctx.org_id, name=body.name.strip(), prefix=raw[:12], key_hash=token_hash(raw), created_by=ctx.user.id,
+                  kind=body.kind, allowed_origins=origins or None)
     db.add(k)
     db.flush()
     audit.record(db, "ingest_key.created", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="ingest_key", resource_id=k.id, meta={"name": k.name})
@@ -122,7 +134,7 @@ async def _read_body(request: Request, limit: int) -> bytes:
 def _authenticate(raw: str) -> uuid.UUID:
     db = session_factory()()
     try:
-        k = db.scalar(select(IngestKey).where(IngestKey.key_hash == token_hash(raw), IngestKey.revoked_at.is_(None)))
+        k = db.scalar(select(IngestKey).where(IngestKey.key_hash == token_hash(raw), IngestKey.revoked_at.is_(None), IngestKey.kind == "server"))
         if k is None:
             raise HTTPException(status_code=401, detail="Missing or invalid ingest key")
         now = utcnow()

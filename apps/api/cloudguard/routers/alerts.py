@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from .. import audit, incidents, ratelimit
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
-from ..models import Alert, AlertEvent, AlertRule, IncidentAnalysis, Notification, Server, User
+from ..models import Alert, AlertEvent, AlertRule, IncidentAnalysis, Notification, Server, Slo, User
 from ..schemas import PERCENT_METRICS, THRESHOLD_METRICS, AlertRuleIn, AlertRulePatch
 
 router = APIRouter(prefix="/api/v1", tags=["alerts"])
@@ -126,7 +126,7 @@ def resolve(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require
 
 def rule_out(r: AlertRule) -> dict:
     return {"id": str(r.id), "name": r.name, "metric": r.metric, "threshold": r.threshold, "duration_seconds": r.duration_seconds, "severity": r.severity,
-            "server_id": str(r.server_id) if r.server_id else None, "service": r.service, "enabled": r.enabled, "notify_email": r.notify_email, "created_at": r.created_at}
+            "server_id": str(r.server_id) if r.server_id else None, "service": r.service, "params": r.params, "enabled": r.enabled, "notify_email": r.notify_email, "created_at": r.created_at}
 
 
 @router.get("/alert-rules")
@@ -137,12 +137,13 @@ def list_rules(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
 @router.post("/alert-rules", status_code=201)
 def create_rule(body: AlertRuleIn, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
     _check_threshold(body.metric, body.threshold)
+    _check_params(db, ctx, body.metric, body.params)
     if body.server_id:
         get_server(db, ctx, body.server_id)
     count = db.scalar(select(func.count()).select_from(AlertRule).where(AlertRule.organization_id == ctx.org_id))
     if count >= 200:
         raise HTTPException(status_code=400, detail="Too many alert rules")
-    r = AlertRule(organization_id=ctx.org_id, created_by=ctx.user.id, **body.model_dump())
+    r = AlertRule(organization_id=ctx.org_id, created_by=ctx.user.id, **body.model_dump(mode="json"))
     db.add(r)
     db.flush()
     audit.record(db, "alert_rule.created", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert_rule", resource_id=r.id, meta={"metric": r.metric})
@@ -157,6 +158,14 @@ def _check_threshold(metric: str, threshold) -> None:
         raise HTTPException(status_code=422, detail="Threshold must be a percentage between 0 and 100")
 
 
+def _check_params(db: Session, ctx: OrgCtx, metric: str, params) -> None:
+    if metric == "anomaly" and (params is None or params.base_metric is None):
+        raise HTTPException(status_code=422, detail="Anomaly rules need params.base_metric")
+    if metric == "slo_burn":
+        if params is None or params.slo_id is None or db.scalar(select(Slo.id).where(Slo.id == params.slo_id, Slo.organization_id == ctx.org_id)) is None:
+            raise HTTPException(status_code=422, detail="SLO burn rules need params.slo_id of an existing SLO")
+
+
 def _get_rule(db: Session, ctx: OrgCtx, rule_id: uuid.UUID) -> AlertRule:
     r = db.scalar(select(AlertRule).where(AlertRule.id == rule_id, AlertRule.organization_id == ctx.org_id))
     if r is None:
@@ -167,7 +176,9 @@ def _get_rule(db: Session, ctx: OrgCtx, rule_id: uuid.UUID) -> AlertRule:
 @router.patch("/alert-rules/{rule_id}")
 def patch_rule(rule_id: uuid.UUID, body: AlertRulePatch, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
     r = _get_rule(db, ctx, rule_id)
-    changes = body.model_dump(exclude_unset=True)
+    if "params" in body.model_fields_set:
+        _check_params(db, ctx, r.metric, body.params)
+    changes = body.model_dump(exclude_unset=True, mode="json")
     if "threshold" in changes:
         _check_threshold(r.metric, changes["threshold"])
     for k, v in changes.items():

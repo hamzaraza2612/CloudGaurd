@@ -1,0 +1,117 @@
+# CloudGuard cluster agent: reports nodes, pods (with restarts and crash loops) and their CPU/memory from metrics-server.
+# Install:  curl -fsSL https://YOUR-CLOUDGUARD/api/v1/agent/kubernetes.yaml | sed 's/CLOUDGUARD_TOKEN_HERE/cge_.../' | kubectl apply -f -
+# Self-signed CloudGuard certificate: kubectl -n cloudguard create secret generic cloudguard-ca --from-file=ca.pem=/path/to/fullchain.pem
+# Remove:   kubectl delete namespace cloudguard && kubectl delete clusterrole,clusterrolebinding cloudguard-agent
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cloudguard
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cloudguard-agent
+  namespace: cloudguard
+---
+# Read-only: nodes, pods and the metrics API. No secrets, no exec, no nodes/proxy.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloudguard-agent
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods", "namespaces"]
+    verbs: ["get", "list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cloudguard-agent
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cloudguard-agent }
+subjects: [{ kind: ServiceAccount, name: cloudguard-agent, namespace: cloudguard }]
+---
+# The agent stores its long-lived credential here after the one-time enrollment; it may touch only this one secret.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cloudguard-agent-credential
+  namespace: cloudguard
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cloudguard-agent-credential
+  namespace: cloudguard
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["cloudguard-agent-credential"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cloudguard-agent-credential
+  namespace: cloudguard
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: cloudguard-agent-credential }
+subjects: [{ kind: ServiceAccount, name: cloudguard-agent, namespace: cloudguard }]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cloudguard-enrollment
+  namespace: cloudguard
+type: Opaque
+stringData:
+  token: "CLOUDGUARD_TOKEN_HERE"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudguard-agent
+  namespace: cloudguard
+  labels: { app: cloudguard-agent }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: cloudguard-agent } }
+  template:
+    metadata:
+      labels: { app: cloudguard-agent }
+    spec:
+      serviceAccountName: cloudguard-agent
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: agent
+          image: python:3.12-alpine
+          # Fetches the same agent file the Linux installer uses, from your CloudGuard server, then runs it in cluster mode.
+          command: ["python", "-c"]
+          args:
+            - |
+              import os, ssl, urllib.request
+              url = os.environ["CLOUDGUARD_URL"].rstrip("/")
+              ca = "/etc/cloudguard-ca/ca.pem"
+              ctx = ssl.create_default_context(cafile=ca) if os.path.exists(ca) else ssl.create_default_context()
+              src = urllib.request.urlopen(url + "/api/v1/agent/cloudguard-agent.py", timeout=30, context=ctx).read()
+              open("/tmp/cloudguard_agent.py", "wb").write(src)
+              os.execvp("python", ["python", "/tmp/cloudguard_agent.py", "kubernetes"] + (["--ca-file", ca] if os.path.exists(ca) else []))
+          env:
+            - { name: CLOUDGUARD_URL, value: "CLOUDGUARD_URL_HERE" }
+            - { name: CLOUDGUARD_CLUSTER_NAME, value: "CLOUDGUARD_CLUSTER_NAME_HERE" }
+            - name: CLOUDGUARD_TOKEN
+              valueFrom: { secretKeyRef: { name: cloudguard-enrollment, key: token } }
+          resources:
+            requests: { cpu: 20m, memory: 48Mi }
+            limits: { cpu: 200m, memory: 160Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: ca, mountPath: /etc/cloudguard-ca, readOnly: true }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        - name: ca
+          secret: { secretName: cloudguard-ca, optional: true }

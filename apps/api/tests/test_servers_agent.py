@@ -169,3 +169,50 @@ def test_windows_agent_protocol_event_logs_and_services(owner):
     assert a.post("/api/v1/agent/services", headers=h, json={"services": svc}).status_code == 200
     kinds = {i["kind"]: i for i in owner.get(f"/api/v1/servers/{sid}/services").json()["items"]}
     assert kinds["windows_service"]["ok"] is False and kinds["mssql"]["data"]["user_connections"] == 12
+
+
+def test_kubernetes_cluster_agent_payloads(owner):
+    import importlib.util
+
+    from cloudguard.routers.agent import AGENT_DIR
+
+    sid, cred = enroll(owner)
+    a = new_client()
+    h = agent_headers(cred)
+    spec = importlib.util.spec_from_file_location("cg_agent", AGENT_DIR / "cloudguard_agent.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeKube:
+        namespace = "cloudguard"
+
+        def get(self, path):
+            if path == "/version":
+                return {"gitVersion": "v1.30.2"}
+            if path == "/api/v1/nodes":
+                return {"items": [{"metadata": {"name": "n1"}, "spec": {}, "status": {"allocatable": {"cpu": "2", "memory": "4Gi"},
+                                                                                    "conditions": [{"type": "Ready", "status": "False"}]}}]}
+            if path.startswith("/api/v1/pods"):
+                return {"items": [{"metadata": {"name": "api-7d9", "namespace": "prod", "uid": "11111111-2222-3333-4444-555555555555"},
+                                   "spec": {"nodeName": "n1", "containers": [{"image": "api:1"}]},
+                                   "status": {"phase": "Running", "containerStatuses": [{"restartCount": 5, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}}]}
+            if path.endswith("/pods"):
+                return {"items": [{"metadata": {"name": "api-7d9", "namespace": "prod"}, "containers": [{"usage": {"cpu": "100m", "memory": "64Mi"}}]}]}
+            return {"items": [{"metadata": {"name": "n1"}, "usage": {"cpu": "1", "memory": "1Gi"}}]}
+
+    k = mod.KubeAgent({"api_url": "https://x", "credential": cred, "cluster_name": "prod-cluster"}, FakeKube())
+    sample, services, containers, stats = k.collect()
+    assert a.post("/api/v1/agent/heartbeat", headers=h, json={**k.host(), "queue_size": 0}).status_code == 200
+    assert a.post("/api/v1/agent/metrics", headers=h, json={"samples": [sample]}).json()["accepted"] == 1
+    assert a.post("/api/v1/agent/services", headers=h, json={"services": services}).status_code == 200
+    r = a.post("/api/v1/agent/containers/snapshot", headers=h, json={"docker_available": True, "docker_version": "kubernetes", "containers": containers, "stats": stats})
+    assert r.status_code == 200, r.text
+    srv = owner.get(f"/api/v1/servers/{sid}").json()
+    assert srv["platform"] == "kubernetes" and srv["latest"]["cpu_percent"] == 50.0
+    node = owner.get(f"/api/v1/servers/{sid}/services").json()["items"][0]
+    assert node["kind"] == "k8s_node" and node["ok"] is False and node["last_error"] == "NotReady"
+    pod = owner.get(f"/api/v1/servers/{sid}/containers").json()["items"][0]
+    assert pod["name"] == "api-7d9" and pod["state"] == "restarting" and pod["restart_count"] == 5
+    assert owner.get(f"/api/v1/servers/{sid}/container-stats").json()["items"][0]["cpu_percent"] == 10.0
+    y = a.get("/api/v1/agent/kubernetes.yaml?cluster=prod-cluster").text
+    assert "CLOUDGUARD_URL_HERE" not in y and "prod-cluster" in y and "CLOUDGUARD_TOKEN_HERE" in y and "nodes/proxy" in y  # only in the comment
