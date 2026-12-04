@@ -11,3 +11,4 @@ out/
 /data/
 infra/nginx/certs/*
 !infra/nginx/certs/.gitkeep
+*.tsbuildinfo
