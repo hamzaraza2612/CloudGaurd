@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CloudGuard MVP Demo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a product walkthrough shown before build starts
+   IDEA the shipped CloudGuard console itself, inside a browser frame
+   PICTURE the clickable app (overview, servers, logs, alerts, billing)
+   COLOUR white, ink #0b0b10, signal green #00a862 band, mist #eafaf2, red for alerts
+   TYPE Space Grotesk 500/700 + Inter, JetBrains Mono for logs
+   LAYOUT green band with title + figures, app frame full width, then plan rows and needs */
+:root{color-scheme:light dark;--bg:light-dark(#fff,#07130d);--ink:light-dark(#0b0b10,#e8f3ec);--mute:light-dark(#5b6360,#93a69b);--g:#00a862;--mist:light-dark(#eafaf2,#0f2219);--line:light-dark(#dfe6e2,#1f3529);--card:light-dark(#fff,#0b1a12);--red:light-dark(#d4322c,#ff6b63);--amb:light-dark(#b86e00,#f2b24c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;letter-spacing:-.02em;line-height:1.05;margin:0}
+h1{font-size:clamp(32px,5vw,52px);text-wrap:balance}
+h2{font-size:clamp(24px,3vw,32px);margin-bottom:16px}
+h3{font-size:18px}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.top{background:var(--g);color:#fff}
+.top p{max-width:68ch;font-size:17px;margin:14px 0 0}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:0;margin-top:28px;border-top:1px solid #ffffff66}
+.figs div{padding:14px 12px 0 0}.figs b{display:block;font:700 clamp(28px,4vw,40px)/1 "Space Grotesk",sans-serif}.figs span{font-size:14px;opacity:.92}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+button{font:inherit;cursor:pointer;color:inherit}
+.tabs button{min-height:40px;padding:6px 12px;border:1px solid var(--line);background:var(--card);border-radius:8px;font-size:14px}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--g);outline-offset:2px}
+.frame{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card)}
+.bar{display:flex;align-items:center;gap:8px;padding:9px 12px;background:var(--mist);border-bottom:1px solid var(--line);font-size:13px;color:var(--mute)}
+.bar i{width:11px;height:11px;border-radius:50%;background:var(--line);display:inline-block}
+.bar .url{flex:1;background:var(--card);border-radius:6px;padding:3px 10px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.app{display:grid;grid-template-columns:200px minmax(0,1fr);min-height:600px}
+.side{background:var(--ink);color:var(--bg);padding:16px 10px;display:flex;flex-direction:column;gap:2px}
+.logo{font:700 18px "Space Grotesk",sans-serif;padding:4px 10px 14px;display:flex;gap:8px;align-items:center}
+.logo svg{flex:none}
+.side button{text-align:left;background:none;border:0;padding:9px 10px;border-radius:7px;font-size:14px;min-height:40px}
+.side button.on{background:var(--g);color:#fff}
+.side .org{margin-top:auto;font-size:12px;opacity:.7;padding:10px}
+.main{padding:20px clamp(14px,2.5vw,28px);overflow:hidden}
+.crumb{font-size:13px;color:var(--mute);margin-bottom:6px}
+.head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;gap:10px;margin-bottom:16px}
+.head h3{font-size:24px}
+.btn{background:var(--g);color:#fff;border:0;border-radius:8px;padding:9px 14px;min-height:40px;font-weight:600;font-size:14px}
+.btn.alt{background:none;color:var(--ink);border:1px solid var(--line)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(8em,1fr));gap:10px;margin-bottom:16px}
+.k{border:1px solid var(--line);border-radius:10px;padding:12px}
+.k span{font-size:13px;color:var(--mute)}.k b{display:block;font:700 28px/1.1 "Space Grotesk",sans-serif;margin-top:4px}
+.grid2{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px}
+.box{border:1px solid var(--line);border-radius:10px;padding:14px}
+.box h4{margin:0 0 10px;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font-weight:600;color:var(--mute);font-size:13px;border-bottom:1px solid var(--line);padding:8px 6px}
+td{border-bottom:1px solid var(--line);padding:9px 6px}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.click{cursor:pointer}tr.click:hover td{background:var(--mist)}
+.dot{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:13px}
+.dot::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
+.ok{color:var(--g)}.off{color:var(--red)}.warn{color:var(--amb)}
+.meter{height:6px;background:var(--mist);border-radius:4px;overflow:hidden;min-width:60px}.meter i{display:block;height:100%;background:var(--g)}
+.fig{position:relative;min-height:200px}.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+svg text{font:12px Inter,sans-serif;fill:var(--mute)}
+.feed{list-style:none;margin:0;padding:0;font-size:14px}.feed li{padding:7px 0;border-bottom:1px solid var(--line)}.feed time{color:var(--mute);font-size:12px;display:block}
+.logs{background:#0b0b10;color:#d7e6dc;font:13px/1.6 "JetBrains Mono",monospace;border-radius:10px;padding:12px;height:330px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.logs .t{color:#6fd3a0}.logs .e{color:#ff8a80}
+.tools{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;align-items:center}
+input,select{font:16px Inter,sans-serif;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);min-height:40px}
+.note{font-size:13px;color:var(--mute)}
+.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:20px;background:var(--mist);white-space:nowrap}
+code,.cmd{font-family:"JetBrains Mono",monospace;font-size:13px}
+.cmd{background:#0b0b10;color:#bff0d4;padding:12px;border-radius:8px;overflow-x:auto;white-space:pre}
+.form{max-width:380px;margin:30px auto;display:grid;gap:12px}
+.form label{display:grid;gap:4px;font-size:14px}
+.hero{display:grid;gap:14px;padding:30px 10px;max-width:620px}
+.hero h3{font-size:clamp(28px,4vw,40px)}
+.plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:10px}
+.plans .box.cur{border-color:var(--g);box-shadow:inset 0 0 0 1px var(--g)}
+.days{display:grid;gap:0;border-top:1px solid var(--line)}
+.day{display:grid;grid-template-columns:110px minmax(0,1fr) minmax(0,1fr);gap:18px;padding:16px 0;border-bottom:1px solid var(--line)}
+.day b{font:700 20px "Space Grotesk",sans-serif}.day ul{margin:0;padding-left:18px}.day .ex{font-size:14px;background:var(--mist);border-radius:8px;padding:10px}
+.arch{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.arch div{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card);font-size:14px}.arch div b{display:block}
+.arch span{color:var(--g);font-weight:700}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(16em,1fr));gap:24px}
+.cols ul{margin:0;padding-left:18px}
+.alt-bg{background:var(--mist)}
+@media(max-width:760px){.app{grid-template-columns:minmax(0,1fr)}.side{flex-direction:row;flex-wrap:wrap;padding:8px}.side .org,.logo{display:none}.grid2{grid-template-columns:minmax(0,1fr)}.day{grid-template-columns:minmax(0,1fr);gap:8px}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.hide-s{display:none}}
+</style></head><body>
+
+<section class="band top"><div class="wrap">
+<h1>CloudGuard: 7 din mein kya banega, kaisa dikhega</h1>
+<p>Ek SaaS dashboard jahan customer apne Linux servers aur Docker containers ko ek jagah monitor kare: server health, container logs (sirf 7 din), alerts, team roles aur subscription. Neeche asli product ka clickable demo hai. Upar tabs ya andar sidebar par click karke har screen dekhein.</p>
+<div class="figs">
+<div><b>7 din</b><span>MVP delivery target</span></div>
+<div><b>18</b><span>screens / pages</span></div>
+<div><b>4 roles</b><span>Owner, Admin, Operator, Viewer</span></div>
+<div><b>7 din</b><span>log retention, UTC daily files</span></div>
+<div><b>~45</b><span>API endpoints</span></div>
+</div></div></section>
+
+<section class="band"><div class="wrap">
+<h2>Product demo</h2>
+<div class="tabs" id="tabs"></div>
+<div class="frame">
+<div class="bar"><i></i><i></i><i></i><span class="url" id="url">app.cloudguard.example/overview</span></div>
+<div class="app" id="app"><nav class="side" id="side" aria-label="App navigation"></nav><main class="main" id="main"></main></div>
+</div>
+<p class="note">Demo mein numbers, servers aur log lines sample hain, sirf dikhane ke liye. Asli product mein yeh sab agent se aane wala real data hoga; khali account par "Add your first server" empty state dikhega.</p>
+</div></section>
+
+<section class="band alt-bg"><div class="wrap">
+<h2>System kaise kaam karega</h2>
+<div class="arch">
+<div><b>Linux agent</b>Customer ke server par (Python, systemd)</div><span>HTTPS →</span>
+<div><b>Nginx + TLS</b>Reverse proxy</div><span>→</span>
+<div><b>FastAPI</b>/api/v1, auth, tenant checks</div><span>→</span>
+<div><b>PostgreSQL</b>users, servers, metrics, metadata</div>
+<div><b>Redis + Celery</b>alerts, 7-day cleanup, jobs</div>
+<div><b>Log storage</b>S3 / volume: logs/org/server/container/YYYY-MM-DD.log.gz</div>
+<div><b>Next.js web</b>Dashboard jo browser mein chalta hai</div>
+</div>
+<p class="note">Browser kabhi seedha database, Redis, Docker socket ya storage se baat nahi karta. Agent sirf data bhejta hai, dashboard se server par koi command nahi chalti.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+<h2>7 din ka plan</h2>
+<div class="days" id="days"></div>
+</div></section>
+
+<section class="band alt-bg"><div class="wrap cols">
+<div><h2>Aap se kya chahiye hoga</h2><ul>
+<li><b>Day 2–4 test ke liye:</b> ek Linux server (Ubuntu 22.04/24.04, Docker installed). Main is container mein bhi test karunga, lekin asli host par check zaroori hai.</li>
+<li><b>Deploy ke liye (Day 7):</b> ek VPS (2 vCPU / 4 GB), domain name, aur us ka DNS.</li>
+<li><b>Baad mein bhi chalega:</b> SMTP (email verify/reset), S3 keys (warna server ka volume), payment provider (Stripe ya Paddle) ki sandbox keys.</li>
+<li>Plans ke naam aur prices aap batayein; tab tak placeholders configurable rahenge.</li></ul></div>
+<div><h2>MVP mein nahi (baad mein)</h2><ul>
+<li>Kubernetes, Windows agent, mobile app</li>
+<li>Remote shell / commands, auto-remediation</li>
+<li>SSO/SAML, AI incident analysis, anomaly detection</li>
+<li>MFA (agar asaan raha to add kar denge)</li>
+<li>Customer ke liye 7 din se zyada log retention</li></ul></div>
+</div></section>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const servers=[
+{n:'prod-web-01',h:'ip-10-0-1-12',os:'Ubuntu 24.04',st:'ok',cpu:42,mem:61,disk:48,ct:9,hb:'12s ago',v:'0.1.0'},
+{n:'prod-db-01',h:'ip-10-0-1-30',os:'Ubuntu 22.04',st:'ok',cpu:18,mem:83,disk:71,ct:3,hb:'8s ago',v:'0.1.0'},
+{n:'staging-01',h:'stg-box',os:'Debian 12',st:'warn',cpu:91,mem:57,disk:39,ct:12,hb:'20s ago',v:'0.1.0'},
+{n:'client-acme-vps',h:'acme-vps',os:'Ubuntu 22.04',st:'off',cpu:0,mem:0,disk:88,ct:5,hb:'14 min ago',v:'0.0.9'}];
+const conts=[
+{n:'api',img:'acme/api:2.3.1',st:'running',rs:0,up:'3 days',drv:'json-file'},
+{n:'web',img:'acme/web:2.3.1',st:'running',rs:0,up:'3 days',drv:'json-file'},
+{n:'worker',img:'acme/api:2.3.1',st:'restarting',rs:7,up:'40s',drv:'json-file'},
+{n:'nginx',img:'nginx:1.27',st:'running',rs:1,up:'12 days',drv:'local'},
+{n:'postgres',img:'postgres:16',st:'running',rs:0,up:'12 days',drv:'json-file'},
+{n:'legacy-cron',img:'acme/cron:1.0',st:'exited',rs:0,up:'-',drv:'syslog'}];
+const alerts=[
+{s:'Critical',t:'Server offline',r:'client-acme-vps',at:'14:02 UTC',st:'Triggered'},
+{s:'Warning',t:'CPU > 85% for 5 min',r:'staging-01',at:'13:47 UTC',st:'Acknowledged by Sara'},
+{s:'Warning',t:'Memory > 80% for 10 min',r:'prod-db-01',at:'11:20 UTC',st:'Triggered'},
+{s:'Info',t:'Container worker restarting',r:'prod-web-01',at:'Yesterday',st:'Resolved'}];
+const cls=s=>s==='ok'||s==='running'?'ok':s==='off'||s==='exited'?'off':'warn';
+const lbl=s=>({ok:'Online',warn:'Degraded',off:'Offline'}[s]||s);
+const meter=v=>`<div class="meter" title="${v}%"><i style="width:${v}%"></i></div>`;
+const views={
+landing:{u:'cloudguard.example',side:false,h:()=>`<div class="hero"><h3>Apne servers aur containers, ek secure dashboard mein</h3><p>CPU, memory, disk, Docker containers aur unke logs dekhein. Alerts set karein, team ko roles dein. 14 din free trial.</p><div class="tools"><button class="btn" data-go="signup">Start free trial</button><button class="btn alt" data-go="signin">Sign in</button></div><p class="note">Linux + Docker · 7-day log retention · Role-based access · No remote shell</p></div>`},
+signup:{u:'cloudguard.example/signup',side:false,h:()=>`<form class="form" onsubmit="return false"><h3>Create your account</h3><label>Email<input id="su-e" type="email" value="hamza@agency.example"></label><label>Password<input id="su-p" type="password" value="xxxxxxxxxxxx"></label><label>Organization name<input id="su-o" value="Raza Digital"></label><button class="btn" data-go="overview">Create account</button><p class="note">Password Argon2id se hash hota hai. Email verify link SMTP set hone par jayega.</p></form>`},
+signin:{u:'cloudguard.example/signin',side:false,h:()=>`<form class="form" onsubmit="return false"><h3>Sign in</h3><label>Email<input id="si-e" type="email" value="hamza@agency.example"></label><label>Password<input id="si-p" type="password" value="xxxxxxxxxxxx"></label><button class="btn" data-go="overview">Sign in</button><button class="btn alt" type="button">Forgot password?</button></form>`},
+overview:{u:'app.cloudguard.example/overview',nav:'overview',h:()=>`<div class="head"><h3>Overview</h3><button class="btn" data-go="add">+ Add server</button></div>
+<div class="kpis"><div class="k"><span>Servers</span><b>4</b></div><div class="k"><span>Online</span><b class="ok">3</b></div><div class="k"><span>Containers</span><b>29</b></div><div class="k"><span>Active alerts</span><b class="off">2</b></div></div>
+<div class="grid2"><div class="box"><h4>Server health</h4><table><thead><tr><th>Server</th><th>Status</th><th class="hide-s">CPU</th><th class="hide-s">Memory</th><th class="n">Heartbeat</th></tr></thead><tbody>${servers.map((s,i)=>`<tr class="click" data-go="server" data-i="${i}"><td>${esc(s.n)}</td><td><span class="dot ${cls(s.st)}">${lbl(s.st)}</span></td><td class="hide-s">${meter(s.cpu)}</td><td class="hide-s">${meter(s.mem)}</td><td class="n">${s.hb}</td></tr>`).join('')}</tbody></table></div>
+<div class="box"><h4>Recent activity</h4><ul class="feed"><li>Alert triggered: client-acme-vps offline<time>14:02 UTC</time></li><li>Sara acknowledged CPU alert on staging-01<time>13:51 UTC</time></li><li>Ali downloaded logs: api, 2026-12-03<time>12:10 UTC</time></li><li>Server prod-db-01 enrolled<time>Yesterday</time></li></ul><h4 style="margin-top:14px">Plan</h4><p class="note" style="margin:0">Trial · 10 din baqi · 4 / 5 servers</p></div></div>`},
+servers:{u:'app.cloudguard.example/servers',nav:'servers',h:()=>`<div class="head"><h3>Servers</h3><button class="btn" data-go="add">+ Add server</button></div><div class="box"><table><thead><tr><th>Name</th><th>Status</th><th class="hide-s">OS</th><th class="n">CPU</th><th class="n">Mem</th><th class="n">Disk</th><th class="n hide-s">Containers</th><th class="n hide-s">Agent</th></tr></thead><tbody>${servers.map((s,i)=>`<tr class="click" data-go="server" data-i="${i}"><td><b>${esc(s.n)}</b><div class="note">${esc(s.h)}</div></td><td><span class="dot ${cls(s.st)}">${lbl(s.st)}</span></td><td class="hide-s">${s.os}</td><td class="n">${s.st==='off'?'—':s.cpu+'%'}</td><td class="n">${s.st==='off'?'—':s.mem+'%'}</td><td class="n">${s.disk}%</td><td class="n hide-s">${s.ct}</td><td class="n hide-s">${s.v}</td></tr>`).join('')}</tbody></table></div>`},
+server:{u:'app.cloudguard.example/servers/prod-web-01',nav:'servers',h:()=>{const s=servers[cur.i||0];return `<div class="crumb">Servers / ${esc(s.n)}</div><div class="head"><h3>${esc(s.n)} <span class="dot ${cls(s.st)}">${lbl(s.st)}</span></h3><div class="tools"><button class="btn" data-go="containers">Containers (${s.ct})</button><button class="btn alt">Rename</button><button class="btn alt">Revoke agent</button></div></div>
+<div class="kpis"><div class="k"><span>CPU</span><b>${s.cpu}%</b></div><div class="k"><span>Memory</span><b>${s.mem}%</b></div><div class="k"><span>Disk /</span><b>${s.disk}%</b></div><div class="k"><span>Load (1m)</span><b>1.42</b></div><div class="k"><span>Uptime</span><b>23d</b></div></div>
+<div class="grid2"><div class="box"><h4>CPU % · last 6 hours (your timezone, PKT)</h4><div class="fig"><svg id="chart"></svg></div></div><div class="box"><h4>Details</h4><table><tbody><tr><td>Hostname</td><td>${esc(s.h)}</td></tr><tr><td>OS</td><td>${s.os}, kernel 6.8</td></tr><tr><td>Arch</td><td>x86_64</td></tr><tr><td>Agent</td><td>v${s.v}</td></tr><tr><td>Last heartbeat</td><td>${s.hb}</td></tr><tr><td>Network</td><td>eth0 up · ↓ 3.1 MB/s ↑ 0.8 MB/s</td></tr><tr><td>Log collection</td><td><span class="pill">Enabled</span></td></tr></tbody></table></div></div>`}},
+containers:{u:'app.cloudguard.example/servers/prod-web-01/containers',nav:'servers',h:()=>`<div class="crumb">Servers / prod-web-01 / Containers</div><div class="head"><h3>Containers</h3><span class="note">Docker 27.1 connected · refreshed 10s ago</span></div><div class="box"><table><thead><tr><th>Name</th><th>State</th><th class="hide-s">Image</th><th class="n">Restarts</th><th class="n hide-s">Up</th><th>Log driver</th></tr></thead><tbody>${conts.map(c=>`<tr class="click" data-go="logs" data-c="${esc(c.n)}"><td><b>${esc(c.n)}</b></td><td><span class="dot ${cls(c.st)}">${c.st}</span></td><td class="hide-s"><code>${esc(c.img)}</code></td><td class="n">${c.rs}</td><td class="n hide-s">${c.up}</td><td>${c.drv==='syslog'?'<span class="warn">syslog, unsupported</span>':c.drv}</td></tr>`).join('')}</tbody></table></div>`},
+logs:{u:'app.cloudguard.example/containers/api/logs',nav:'servers',h:()=>`<div class="crumb">Servers / prod-web-01 / Containers / ${esc(cur.c||'api')} / Logs</div><div class="head"><h3>Logs: ${esc(cur.c||'api')}</h3><span class="note">ID 4f2a9c… · image acme/api:2.3.1</span></div>
+<div class="tools"><select id="lg-d" aria-label="Date">${[0,1,2,3,4,5,6].map(d=>{const t=new Date();t.setUTCDate(t.getUTCDate()-d);const s=t.getUTCFullYear()+'-'+String(t.getUTCMonth()+1).padStart(2,'0')+'-'+String(t.getUTCDate()).padStart(2,'0');return `<option>${s}${d?'':' (today, live)'}</option>`}).join('')}</select><input id="lg-q" placeholder="Search in logs" aria-label="Search"><button class="btn" id="lg-p">Pause</button><button class="btn alt">Download .log.gz</button></div>
+<div class="logs" id="logbox" role="log"></div><p class="note">Sirf 7 UTC din ke logs rakhe jaate hain; purane khud delete ho jaate hain aur unka link bhi kaam nahi karta. Timestamps UTC mein. Log text plain text dikhaya jata hai (HTML/script nahi chalta).</p>`},
+add:{u:'app.cloudguard.example/servers/new',nav:'servers',h:()=>`<div class="head"><h3>Add a server</h3></div><div class="box" style="max-width:760px"><p><b>Step 1.</b> Server ka naam: <input id="ad-n" value="prod-web-02"></p><p><b>Step 2.</b> Yeh command apne Linux server par root se chalayein. Token ek baar use hoga aur 30 minute mein expire.</p><div class="cmd">curl -fsSL https://app.cloudguard.example/install.sh | sudo bash -s -- \\
+  --token cge_9xK2…(sirf abhi dikhega) --docker-logs on</div><p><b>Step 3.</b> Agent connect hote hi server yahan online dikhega.</p><p class="note"><span class="dot warn">Waiting for agent…</span></p></div>`},
+alerts:{u:'app.cloudguard.example/alerts',nav:'alerts',h:()=>`<div class="head"><h3>Alerts</h3><button class="btn alt">Alert rules</button></div><div class="box"><table><thead><tr><th>Severity</th><th>Condition</th><th class="hide-s">Server</th><th class="n">Since</th><th>State</th><th></th></tr></thead><tbody>${alerts.map(a=>`<tr><td><span class="dot ${a.s==='Critical'?'off':a.s==='Warning'?'warn':'ok'}">${a.s}</span></td><td>${a.t}</td><td class="hide-s">${a.r}</td><td class="n">${a.at}</td><td>${a.st}</td><td>${a.st==='Triggered'?'<button class="btn alt ack">Acknowledge</button>':''}</td></tr>`).join('')}</tbody></table></div><div class="box" style="margin-top:14px"><h4>Rules</h4><p class="note" style="margin:0">Server offline &gt; 2 min · CPU &gt; 85% for 5 min · Memory &gt; 80% for 10 min · Disk &gt; 90% for 5 min · Container restarting</p></div>`},
+team:{u:'app.cloudguard.example/team',nav:'team',h:()=>`<div class="head"><h3>Team</h3><button class="btn">Invite member</button></div><div class="box"><table><thead><tr><th>Member</th><th>Role</th><th class="hide-s">Joined</th></tr></thead><tbody>${[['Hamza Raza','Owner','Dec 1'],['Sara Khan','Admin','Dec 2'],['Ali Ahmed','Operator','Dec 3'],['Client viewer','Viewer','Invited']].map(m=>`<tr><td>${m[0]}</td><td><select aria-label="Role" ${m[1]==='Owner'?'disabled':''}>${['Owner','Admin','Operator','Viewer'].map(r=>`<option ${r===m[1]?'selected':''}>${r}</option>`).join('')}</select></td><td class="hide-s">${m[2]}</td></tr>`).join('')}</tbody></table></div><p class="note">Owner: billing + sab kuch · Admin: servers, members, alerts · Operator: dekhna + alerts acknowledge · Viewer: sirf dekhna. Har change audit log mein.</p>`},
+billing:{u:'app.cloudguard.example/billing',nav:'billing',h:()=>`<div class="head"><h3>Subscription</h3><span class="pill">Trial · ends Dec 15</span></div><div class="kpis"><div class="k"><span>Servers used</span><b>4 / 5</b></div><div class="k"><span>Members</span><b>4 / 5</b></div><div class="k"><span>Logs this month</span><b>2.1 GB</b></div></div><div class="plans">${[['Trial','5 servers · 14 din',1],['Starter','10 servers'],['Growth','50 servers · team'],['Agency','200 servers'],['Enterprise','Custom']].map(p=>`<div class="box ${p[2]?'cur':''}"><h4>${p[0]}</h4><p class="note">${p[1]}</p><button class="btn ${p[2]?'alt':''}">${p[2]?'Current':'Choose'}</button></div>`).join('')}</div><p class="note">Prices config mein rakhe jayenge. Paid status sirf payment provider ke verified webhook se on hoga, browser redirect se nahi.</p>`},
+settings:{u:'app.cloudguard.example/settings',nav:'settings',h:()=>`<div class="head"><h3>Organization settings</h3></div><div class="box" style="max-width:560px;display:grid;gap:12px"><label>Organization name<br><input id="st-n" value="Raza Digital"></label><label>Display timezone<br><select id="st-tz"><option>Asia/Karachi (PKT)</option><option>UTC</option></select></label><label><input type="checkbox" checked style="min-height:auto"> Container log collection enabled (per-server bhi band ho sakta hai)</label><p class="note">Audit log: login, enrollment, role changes, log downloads, billing changes sab record hote hain.</p></div>`}};
+const navs=[['overview','Overview'],['servers','Servers'],['alerts','Alerts'],['team','Team'],['billing','Subscription'],['settings','Settings']];
+const tabs=[['landing','Landing'],['signup','Sign up'],['overview','Dashboard'],['servers','Servers'],['server','Server detail'],['containers','Containers'],['logs','Logs'],['add','Add server'],['alerts','Alerts'],['team','Team'],['billing','Billing'],['settings','Settings']];
+let cur={v:'overview'},timer=0,paused=false,ro=null;
+const lines=['GET /api/orders 200 34ms','GET /health 200 1ms','POST /api/login 200 112ms','worker heartbeat ok','GET /api/products?page=2 200 58ms','ERROR payment timeout after 30s order=8812','GET /api/cart 304 4ms','<script>alert(1)<\/script> rendered as plain text'];
+function addLine(){const b=$('#logbox');if(!b||paused)return;const q=($('#lg-q')?.value||'').toLowerCase();const l=lines[Math.floor(Math.random()*lines.length)];if(q&&!l.toLowerCase().includes(q))return;const d=new Date();const ts=d.toISOString().slice(11,23)+'Z';const row=document.createElement('div');const t=document.createElement('span');t.className='t';t.textContent=ts+'  ';const m=document.createElement('span');if(l.startsWith('ERROR'))m.className='e';m.textContent=l;row.append(t,m);b.append(row);if(b.children.length>300)b.firstChild.remove();b.scrollTop=b.scrollHeight}
+function chart(){const s=$('#chart');if(!s)return;const draw=()=>{const W=s.clientWidth,H=s.clientHeight,p=28,n=72;let v=40,pts=[];let seed=7;for(let i=0;i<n;i++){seed=seed*16807%2147483647;v=Math.max(5,Math.min(95,v+(seed/2147483647-.5)*12));pts.push(v)}const x=i=>p+i*(W-p-8)/(n-1),y=v=>H-20-(v/100)*(H-34);const d=pts.map((v,i)=>(i?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1)).join(' ');s.innerHTML=[0,50,100].map(g=>`<line x1="${p}" x2="${W-8}" y1="${y(g)}" y2="${y(g)}" stroke="var(--line)"/><text x="0" y="${y(g)+4}">${g}</text>`).join('')+`<path d="${d} L${x(n-1)} ${y(0)} L${p} ${y(0)}Z" fill="var(--g)" opacity=".12"/><path d="${d}" fill="none" stroke="var(--g)" stroke-width="2"/><line x1="${p}" x2="${W-8}" y1="${y(85)}" y2="${y(85)}" stroke="var(--red)" stroke-dasharray="4 4"/><text x="${W-8}" y="${y(85)-6}" text-anchor="end" style="fill:var(--red)">alert 85%</text>`+(W>520?['-6h','-4h','-2h','now'].map((t,i)=>`<text x="${p+i*(W-p-8)/3}" y="${H-4}" text-anchor="${i===3?'end':i?'middle':'start'}">${t}</text>`).join(''):'')};if(ro)ro.disconnect();ro=new ResizeObserver(draw);ro.observe(s)}
+function go(v,data={}){cur={v,...data};const V=views[v];$('#url').textContent=V.u;$('#app').style.gridTemplateColumns=V.side===false?'minmax(0,1fr)':'';$('#side').style.display=V.side===false?'none':'';$('#side').innerHTML=`<div class="logo"><svg width="22" height="22" viewBox="0 0 24 24"><path d="M12 2 3 6v6c0 5 4 9 9 10 5-1 9-5 9-10V6z" fill="#00a862"/><path d="m8 12 3 3 5-6" stroke="#fff" stroke-width="2.2" fill="none"/></svg>CloudGuard</div>`+navs.map(n=>`<button data-go="${n[0]}" class="${V.nav===n[0]?'on':''}">${n[1]}</button>`).join('')+`<div class="org">Raza Digital · Owner</div>`;$('#main').innerHTML=V.h();$('#tabs').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.go===v));clearInterval(timer);paused=false;if(v==='logs'){for(let i=0;i<14;i++)addLine();timer=setInterval(addLine,900)}if(v==='server')chart()}
+$('#tabs').innerHTML=tabs.map(t=>`<button data-go="${t[0]}" aria-pressed="false">${t[1]}</button>`).join('');
+document.addEventListener('click',e=>{const t=e.target.closest('[data-go]');if(t){e.preventDefault();go(t.dataset.go,{i:+t.dataset.i||0,c:t.dataset.c});return}if(e.target.id==='lg-p'){paused=!paused;e.target.textContent=paused?'Resume':'Pause'}if(e.target.classList.contains('ack')){const td=e.target.closest('td');td.previousElementSibling.textContent='Acknowledged by you';td.textContent=''}});
+const days=[
+['Day 1','Foundation',['Monorepo: apps/web, apps/api, apps/agent, infra','Docker Compose: Postgres, Redis, API, web, worker','Alembic migrations, register/login/logout, sessions','Organization banana, roles, protected dashboard'],'User register, sign in, organization bana kar dashboard khol sake.'],
+['Day 2','Server enrollment + agent',['One-time token (hashed, expiry, single-use)','Python agent + systemd + install.sh','Heartbeat, server list, online/offline','Revoke, replay aur tenant tests'],'Asli Linux server enroll ho kar dashboard mein dikhe.'],
+['Day 3','Metrics + charts',['CPU, memory, disk, load, uptime, network','Metric validation + storage + retention','Server detail page charts','Stale data aur reconnect handling'],'Real metrics timestamps ke sath nazar aayein.'],
+['Day 4','Docker + container logs',['Container discovery aur states','json-file / local driver se logs','UTC daily .log.gz files, cursors (no duplicates)','Live tail + history + search + download UI'],'Real container logs dikhein, har din ki alag file.'],
+['Day 5','Retention, alerts, security',['7-day expiry API mein + daily cleanup worker','Alert rules, trigger, acknowledge, resolve','Audit events, role checks','Cross-tenant security tests'],'Purane logs inaccessible, alerts kaam karein.'],
+['Day 6','Billing + completion',['Plans, trial, server/member limits','Billing adapter + webhook signature/idempotency','Team invites, settings, empty/error states'],'Subscription test mode mein chale, limits enforce hon.'],
+['Day 7','Stabilize + deploy',['Full tests, clean migrations','Compose deploy from scratch, Nginx TLS','Docs: install, deploy, backup/restore, security','Final status aur known limitations'],'Deployable MVP, tested core flows ke sath.']];
+$('#days').innerHTML=days.map(d=>`<div class="day"><div><b>${d[0]}</b><div class="note">${d[1]}</div></div><ul>${d[2].map(x=>`<li>${x}</li>`).join('')}</ul><div class="ex"><b>Done jab:</b> ${d[3]}</div></div>`).join('');
+go('overview');
+}
+</script>
+</body></html>
