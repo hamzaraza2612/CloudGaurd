@@ -1,0 +1,11 @@
+# Optional: keep all CloudGuard data in one host folder instead of Docker's default location.
+# Usage: set CG_DATA_DIR in .env (for example /mnt/data/CG-data), create the folders, then
+#   docker compose -f docker-compose.yml -f docker-compose.datadir.yml up -d
+# Folders needed: $CG_DATA_DIR/{postgres,redis,logs,certbot}; logs must be owned by uid 10001.
+x-bind: &bind
+  driver: local
+volumes:
+  pgdata: { <<: *bind, driver_opts: { type: none, o: bind, device: "${CG_DATA_DIR:?set CG_DATA_DIR}/postgres" } }
+  redisdata: { <<: *bind, driver_opts: { type: none, o: bind, device: "${CG_DATA_DIR:?set CG_DATA_DIR}/redis" } }
+  logstore: { <<: *bind, driver_opts: { type: none, o: bind, device: "${CG_DATA_DIR:?set CG_DATA_DIR}/logs" } }
+  certbot-www: { <<: *bind, driver_opts: { type: none, o: bind, device: "${CG_DATA_DIR:?set CG_DATA_DIR}/certbot" } }
