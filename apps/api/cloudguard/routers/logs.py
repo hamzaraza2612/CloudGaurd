@@ -1,22 +1,24 @@
+import logging
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from .. import audit, billing, logstore, ratelimit
+from .. import audit, billing, logindex, logstore, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import AgentCtx, OrgCtx, agent_ctx, org_ctx, require
-from ..models import Container, ContainerDailyLogFile, LogChunk, LogUploadSession, Organization
+from ..models import Container, ContainerDailyLogFile, LogChunk, LogLine, LogUploadSession, Organization, Server
 from ..schemas import CompleteUploadIn, UploadSessionIn
 from ..storage import StorageError, get_storage
 from .servers import connection_state, get_container
 
 router = APIRouter(prefix="/api/v1", tags=["logs"])
+log = logging.getLogger("cloudguard.logs")
 MAX_SCAN_CHUNKS = 64
 
 
@@ -164,6 +166,11 @@ def complete_upload(body: CompleteUploadIn, ctx: AgentCtx = Depends(agent_ctx), 
     if sess.last_ts and (day.last_ts is None or sess.last_ts > day.last_ts):
         day.last_ts = sess.last_ts
     day.updated_at = utcnow()
+    try:
+        logindex.index_chunk(db, org_id=sess.organization_id, server_id=sess.server_id, container_id=sess.container_id, data=storage.get(ck),
+                             fallback_ts=sess.first_ts or day.first_ts or utcnow(), limit=get_settings().log_chunk_max_uncompressed_bytes)
+    except ValueError:
+        log.warning("log chunk could not be indexed for search", extra={"chunk": ck})
     sess.status = "completed"
     db.commit()
     return {"status": "completed", "seq": seq}
@@ -321,3 +328,63 @@ def download_logs(container_id: uuid.UUID, request: Request, date: date = Query(
     return StreamingResponse(gen(), media_type="application/gzip", headers={
         "Content-Disposition": f'attachment; filename="{safe}-{date.isoformat()}.log.gz"', "Cache-Control": "no-store",
     })
+
+
+@router.get("/logs/search")
+def search_logs(
+    request: Request,
+    q: str = Query("", max_length=200),
+    level: str | None = Query(None, pattern="^(error|warn|info|debug)$"),
+    server_id: uuid.UUID | None = None,
+    container_id: uuid.UUID | None = None,
+    start: datetime | None = Query(None, alias="from"),
+    end: datetime | None = Query(None, alias="to"),
+    before: str | None = Query(None, max_length=80, description="cursor from the previous page"),
+    limit: int = Query(100, ge=1, le=500),
+    facets: bool = False,
+    ctx: OrgCtx = Depends(org_ctx),
+    db: Session = Depends(get_db),
+):
+    """Search every container's logs in the retention window (case-insensitive substring match)."""
+    ratelimit.enforce(request, "log-search", 60, str(ctx.user.id))
+    now = utcnow()
+    oldest = datetime.combine(min(logstore.retained_dates(now)), datetime.min.time(), tzinfo=now.tzinfo)
+    start = max(start or now - timedelta(hours=24), oldest)
+    end = min(end or now, now + timedelta(minutes=5))
+    cond = [LogLine.organization_id == ctx.org_id, LogLine.ts >= start, LogLine.ts <= end]
+    if q.strip():
+        esc = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        cond.append(LogLine.message.ilike(f"%{esc}%", escape="\\"))
+    if level:
+        cond.append(LogLine.level == level)
+    if server_id:
+        cond.append(LogLine.server_id == server_id)
+    if container_id:
+        cond.append(LogLine.container_id == container_id)
+    page = list(cond)
+    if before:
+        try:
+            bts, bid = before.rsplit("_", 1)
+            page.append(tuple_(LogLine.ts, LogLine.id) < tuple_(datetime.fromisoformat(bts), int(bid)))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid cursor")
+    rows = db.execute(
+        select(LogLine, Container.name, Server.name).join(Container, Container.id == LogLine.container_id).join(Server, Server.id == LogLine.server_id)
+        .where(*page).order_by(LogLine.ts.desc(), LogLine.id.desc()).limit(limit + 1)
+    ).all()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    out = {
+        "from": start, "to": end,
+        "items": [{"id": r.LogLine.id, "ts": r.LogLine.ts, "stream": r.LogLine.stream, "level": r.LogLine.level, "message": r.LogLine.message,
+                   "container_id": str(r.LogLine.container_id), "container": r[1], "server_id": str(r.LogLine.server_id), "server": r[2]} for r in rows],
+        "next_cursor": f"{rows[-1].LogLine.ts.isoformat()}_{rows[-1].LogLine.id}" if more and rows else None,
+    }
+    if facets:
+        lv = db.execute(select(LogLine.level, func.count()).where(*cond).group_by(LogLine.level)).all()
+        top = db.execute(
+            select(Container.id, Container.name, Server.name, func.count()).select_from(LogLine).join(Container, Container.id == LogLine.container_id).join(Server, Server.id == LogLine.server_id)
+            .where(*cond).group_by(Container.id, Container.name, Server.name).order_by(func.count().desc()).limit(10)
+        ).all()
+        out["facets"] = {"levels": {(k or "none"): v for k, v in lv}, "containers": [{"id": str(i), "name": n, "server": sn, "count": c} for i, n, sn, c in top]}
+    return out

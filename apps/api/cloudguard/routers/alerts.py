@@ -5,10 +5,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from .. import audit
+from .. import audit, incidents, ratelimit
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
-from ..models import Alert, AlertEvent, AlertRule, Notification, Server, User
+from ..models import Alert, AlertEvent, AlertRule, IncidentAnalysis, Notification, Server, User
 from ..schemas import PERCENT_METRICS, THRESHOLD_METRICS, AlertRuleIn, AlertRulePatch
 
 router = APIRouter(prefix="/api/v1", tags=["alerts"])
@@ -67,6 +67,37 @@ def get_alert(alert_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Session =
     srv = db.get(Server, a.server_id) if a.server_id else None
     return {**alert_out(a, srv.name if srv else None, users),
             "events": [{"event": e.event, "actor": users.get(e.actor_user_id), "data": e.data, "created_at": e.created_at} for e in events]}
+
+
+@router.get("/alerts/{alert_id}/explain")
+def explain(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    ratelimit.enforce(request, "explain", 60, str(ctx.org_id))
+    a = _get_alert(db, ctx, alert_id)
+    report = incidents.explain(db, a)
+    last = db.scalar(select(IncidentAnalysis).where(IncidentAnalysis.alert_id == a.id, IncidentAnalysis.organization_id == ctx.org_id)
+                     .order_by(IncidentAnalysis.created_at.desc()).limit(1))
+    report["ai"] = {"available": incidents.ai_available(),
+                    "latest": {"text": last.text, "model": last.model, "created_at": last.created_at} if last else None}
+    return report
+
+
+@router.post("/alerts/{alert_id}/explain/ai")
+def explain_ai(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require("operator")), db: Session = Depends(get_db)):
+    if not incidents.ai_available():
+        raise HTTPException(status_code=400, detail="AI summaries are not configured. Set CG_ANTHROPIC_API_KEY on the server.")
+    ratelimit.enforce(request, "explain-ai", 10, str(ctx.org_id))
+    a = _get_alert(db, ctx, alert_id)
+    report = incidents.explain(db, a)
+    report.pop("ai", None)
+    try:
+        text, model = incidents.ai_explain(report)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    rec = IncidentAnalysis(organization_id=ctx.org_id, alert_id=a.id, kind="ai", model=model, text=text)
+    db.add(rec)
+    audit.record(db, "alert.ai_explained", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert", resource_id=a.id)
+    db.commit()
+    return {"text": text, "model": model, "created_at": rec.created_at}
 
 
 @router.post("/alerts/{alert_id}/acknowledge")
