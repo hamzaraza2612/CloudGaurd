@@ -1,0 +1,45 @@
+# Deployment & operations
+
+## Services (`docker-compose.yml`)
+| Service | Role |
+|---|---|
+| nginx | TLS termination, HTTP→HTTPS, rate limits (auth 20/min, api 30/s per IP), routes `/api` → api, `/` → web |
+| web | Next.js standalone server |
+| api | FastAPI (uvicorn, 2 workers), serves agent downloads at `/api/v1/install.sh` |
+| worker | Celery worker running jobs |
+| scheduler | Celery beat: alert eval (1 min), stale status (1 min), log retention (hourly), metric retention, token cleanup, subscription reconcile |
+| migrate | one-shot `alembic upgrade head` |
+| postgres, redis | on the `internal` network only (no host ports) |
+
+Container logs of the stack itself use json-file rotation (10 MB × 3).
+
+## TLS (Let's Encrypt)
+`install-server.sh` uses `certbot --standalone` with a deploy hook that copies renewed certs into
+`infra/nginx/certs/` and reloads nginx. Certbot's systemd timer handles renewal. Webroot mode also works:
+`/.well-known/acme-challenge/` is served from the `certbot-www` volume.
+
+## Firewall
+Allow inbound 80/tcp and 443/tcp (plus SSH). Monitored servers only need outbound HTTPS to the platform.
+```bash
+ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw enable
+```
+
+## Upgrade
+```bash
+scripts/backup.sh
+git pull && docker compose up -d --build   # migrate runs before api starts
+```
+## Rollback
+`git checkout <previous tag> && docker compose up -d --build`. If the new version applied a migration that
+the old code cannot use, restore the pre-upgrade backup with `scripts/restore.sh`.
+
+## Monitoring the platform
+- `GET /api/v1/health` (liveness), `GET /api/v1/ready` (DB + Redis).
+- `GET /api/v1/internal/metrics` (request counters, platform-admin session required) is blocked at nginx; reach it on the internal network if you want to scrape it.
+- Platform admin page `/admin` shows orgs, servers, and the last result of every background job.
+
+## Turning it into SaaS later
+Set `CG_BILLING_PROVIDER=stripe`, `CG_STRIPE_SECRET_KEY`, `CG_STRIPE_WEBHOOK_SECRET`, load prices and Stripe price
+ids with `plans-sync`, point a Stripe webhook at `https://<domain>/api/v1/billing/webhook`, configure SMTP, and
+open public signup. Tenancy, plan limits, trials, and 402 enforcement are already built in. Use S3 storage
+(`CG_STORAGE_BACKEND=s3`) for scale.

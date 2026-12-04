@@ -1,0 +1,130 @@
+# CloudGuard single-node deployment. See docs/DEPLOYMENT.md.
+x-api-env: &api-env
+  CG_ENV: production
+  CG_DATABASE_URL: postgresql+psycopg://cloudguard:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/cloudguard
+  CG_REDIS_URL: redis://redis:6379/0
+  CG_SECRET_KEY: ${CG_SECRET_KEY:?set CG_SECRET_KEY}
+  CG_PUBLIC_URL: ${CG_PUBLIC_URL:?set CG_PUBLIC_URL}
+  CG_COOKIE_SECURE: "true"
+  CG_STORAGE_BACKEND: ${CG_STORAGE_BACKEND:-local}
+  CG_STORAGE_LOCAL_DIR: /var/lib/cloudguard/logs
+  CG_S3_BUCKET: ${CG_S3_BUCKET:-}
+  CG_S3_ENDPOINT_URL: ${CG_S3_ENDPOINT_URL:-}
+  CG_S3_REGION: ${CG_S3_REGION:-us-east-1}
+  CG_S3_ACCESS_KEY_ID: ${CG_S3_ACCESS_KEY_ID:-}
+  CG_S3_SECRET_ACCESS_KEY: ${CG_S3_SECRET_ACCESS_KEY:-}
+  CG_SMTP_HOST: ${CG_SMTP_HOST:-}
+  CG_SMTP_PORT: ${CG_SMTP_PORT:-587}
+  CG_SMTP_USER: ${CG_SMTP_USER:-}
+  CG_SMTP_PASSWORD: ${CG_SMTP_PASSWORD:-}
+  CG_SMTP_FROM: ${CG_SMTP_FROM:-CloudGuard <no-reply@localhost>}
+  CG_BILLING_PROVIDER: ${CG_BILLING_PROVIDER:-manual}
+  CG_STRIPE_SECRET_KEY: ${CG_STRIPE_SECRET_KEY:-}
+  CG_STRIPE_WEBHOOK_SECRET: ${CG_STRIPE_WEBHOOK_SECRET:-}
+  CG_TRIAL_DAYS: ${CG_TRIAL_DAYS:-14}
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cloudguard
+      POSTGRES_USER: cloudguard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [internal]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U cloudguard"], interval: 5s, timeout: 3s, retries: 20 }
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
+    volumes: [redisdata:/data]
+    networks: [internal]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 20 }
+    logging: *logging
+
+  migrate:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    image: cloudguard-api:latest
+    command: ["alembic", "upgrade", "head"]
+    environment: *api-env
+    healthcheck: { disable: true }
+    depends_on: { postgres: { condition: service_healthy } }
+    networks: [internal]
+    restart: "no"
+    logging: *logging
+
+  api:
+    image: cloudguard-api:latest
+    restart: unless-stopped
+    environment: *api-env
+    volumes: [logstore:/var/lib/cloudguard/logs]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    networks: [internal, edge]
+    logging: *logging
+
+  worker:
+    image: cloudguard-api:latest
+    restart: unless-stopped
+    command: ["celery", "-A", "cloudguard.worker", "worker", "-l", "info", "--concurrency", "2"]
+    environment: *api-env
+    volumes: [logstore:/var/lib/cloudguard/logs]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    networks: [internal, edge]  # edge: outbound SMTP / S3 for alert emails and log cleanup
+    healthcheck: { test: ["CMD-SHELL", "celery -A cloudguard.worker inspect ping -d celery@$$HOSTNAME -t 5 | grep -q pong"], interval: 60s, timeout: 15s, retries: 3 }
+    logging: *logging
+
+  scheduler:
+    image: cloudguard-api:latest
+    restart: unless-stopped
+    command: ["celery", "-A", "cloudguard.worker", "beat", "-l", "info", "-s", "/tmp/celerybeat-schedule"]
+    environment: *api-env
+    healthcheck: { test: ["CMD-SHELL", "test -f /tmp/celerybeat-schedule"], interval: 60s, timeout: 5s, retries: 3 }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    networks: [internal]
+    logging: *logging
+
+  web:
+    build: { context: apps/web, args: { API_INTERNAL_URL: "http://api:8000" } }
+    image: cloudguard-web:latest
+    restart: unless-stopped
+    depends_on: [api]
+    networks: [edge]
+    logging: *logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { CG_DOMAIN: "${CG_DOMAIN:?set CG_DOMAIN}" }
+    volumes:
+      - ./infra/nginx/cloudguard.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./infra/nginx/certs:/etc/nginx/certs:ro
+      - certbot-www:/var/www/certbot
+    depends_on: [web, api]
+    networks: [edge]
+    healthcheck: { test: ["CMD", "wget", "-qO-", "--no-check-certificate", "https://127.0.0.1/api/v1/health"], interval: 30s, timeout: 5s, retries: 3 }
+    logging: *logging
+
+volumes:
+  pgdata:
+  redisdata:
+  logstore:
+  certbot-www:
+
+networks:
+  internal:
+    internal: true
+  edge:
