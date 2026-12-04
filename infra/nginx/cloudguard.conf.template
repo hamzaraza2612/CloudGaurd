@@ -45,6 +45,12 @@ server {
         proxy_pass http://$api_up;
         proxy_buffering off;
     }
+    # OpenTelemetry OTLP/HTTP (standard path, so exporters only need the base URL)
+    location = /v1/traces {
+        limit_req zone=api burst=200 nodelay;
+        client_max_body_size 8m;
+        proxy_pass http://$api_up;
+    }
     location / {
         proxy_pass http://$web_up;
     }
