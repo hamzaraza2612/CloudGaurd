@@ -1,0 +1,7 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light dark; }
+body { @apply bg-zinc-50 text-ink antialiased dark:bg-zinc-950 dark:text-zinc-100; }
+a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #00a862; outline-offset: 2px; }
