@@ -1,5 +1,6 @@
 """Endpoints used by the Linux agent. The control plane never sends commands; responses carry only config."""
 
+import hashlib
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -10,12 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from .. import audit, billing, ratelimit
+from .. import audit, billing, logindex, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import AgentCtx, agent_ctx
-from ..models import AgentCredential, Container, ContainerEvent, ContainerStat, ProcessSnapshot, EnrollmentToken, Organization, Server, ServerHeartbeat, ServerMetric, ServiceInstance, ServiceSample
-from ..schemas import AgentHost, ContainerSnapshotIn, EnrollIn, HeartbeatIn, MetricsBatchIn, ServicesIn
+from ..models import AgentCredential, Container, ContainerEvent, ContainerStat, LogLine, ProcessSnapshot, EnrollmentToken, Organization, Server, ServerHeartbeat, ServerMetric, ServiceInstance, ServiceSample
+from ..schemas import AgentHost, ContainerSnapshotIn, EnrollIn, HeartbeatIn, LogLinesIn, MetricsBatchIn, ServicesIn
 from ..security import new_token, token_hash
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
@@ -133,7 +134,7 @@ def container_snapshot(body: ContainerSnapshotIn, request: Request, ctx: AgentCt
     if not body.docker_available:
         db.commit()
         return {"ok": True, "containers": 0}
-    existing = {c.docker_id: c for c in db.scalars(select(Container).where(Container.server_id == srv.id))}
+    existing = {c.docker_id: c for c in db.scalars(select(Container).where(Container.server_id == srv.id, Container.kind != "logsource"))}
     first_sync = not existing
     seen = set()
     events: list[tuple[Container, str, dict]] = []
@@ -141,7 +142,7 @@ def container_snapshot(body: ContainerSnapshotIn, request: Request, ctx: AgentCt
         seen.add(ci.docker_id)
         c = existing.get(ci.docker_id)
         if c is None:
-            c = Container(organization_id=srv.organization_id, server_id=srv.id, docker_id=ci.docker_id, name=ci.name, state=ci.state)
+            c = Container(organization_id=srv.organization_id, server_id=srv.id, docker_id=ci.docker_id, name=ci.name, state=ci.state, kind=ci.kind)
             db.add(c)
             if not first_sync:
                 events.append((c, "created", {"state": ci.state, "image": ci.image}))
@@ -155,7 +156,7 @@ def container_snapshot(body: ContainerSnapshotIn, request: Request, ctx: AgentCt
         c.docker_created_at, c.started_at, c.finished_at = ci.created_at, ci.started_at, ci.finished_at
         c.restart_count, c.exit_code, c.log_driver, c.labels = ci.restart_count, ci.exit_code, ci.log_driver, ci.labels
         c.log_supported = (ci.log_driver or "json-file") in SUPPORTED_LOG_DRIVERS
-        c.last_seen_at, c.removed_at = now, None
+        c.last_seen_at, c.removed_at, c.namespace = now, None, ci.namespace
     for did, c in existing.items():
         if did not in seen and c.removed_at is None:
             c.removed_at, c.state = now, "removed"
@@ -200,6 +201,42 @@ def service_samples(body: ServicesIn, request: Request, ctx: AgentCtx = Depends(
     return {"ok": True}
 
 
+@router.post("/logs/lines")
+def log_lines(body: LogLinesIn, request: Request, ctx: AgentCtx = Depends(agent_ctx), db: Session = Depends(get_db)):
+    """Searchable lines from a host log source that is not a Docker container (e.g. Windows Event Log)."""
+    _rl(request, ctx)
+    srv = ctx.server
+    billing.require_usable(db, srv.organization_id)
+    org = db.get(Organization, srv.organization_id)
+    if not (srv.log_collection_enabled and org.log_collection_enabled):
+        return {"accepted": 0, "disabled": True}
+    now = utcnow()
+    key = hashlib.sha256(f"logsource:{body.source}".encode()).hexdigest()
+    c = db.scalar(select(Container).where(Container.server_id == srv.id, Container.docker_id == key))
+    if c is None:
+        if db.query(Container).filter(Container.server_id == srv.id, Container.kind == "logsource").count() >= 20:
+            raise HTTPException(status_code=409, detail="Too many log sources on this server")
+        c = Container(organization_id=srv.organization_id, server_id=srv.id, docker_id=key, name=body.source, state="running", kind="logsource",
+                      log_driver="agent", log_supported=False, first_seen_at=now)
+        db.add(c)
+        db.flush()
+    c.last_seen_at, srv.last_seen_at = now, now
+    oldest = now - timedelta(days=get_settings().log_retention_days)
+    rows = []
+    for ln in body.lines:
+        t = ln.ts if ln.ts and ln.ts.tzinfo else (ln.ts.replace(tzinfo=now.tzinfo) if ln.ts else now)
+        if t < oldest:
+            continue
+        msg = ln.message[: logindex.MAX_MESSAGE].replace("\x00", "")
+        tid, sid = logindex.trace_ids(msg) if "trace" in msg.lower() else (None, None)
+        rows.append(dict(organization_id=srv.organization_id, server_id=srv.id, container_id=c.id, ts=min(t, now), stream="stdout",
+                         level=ln.level or logindex.detect_level(msg), message=msg, trace_id=tid, span_id=sid))
+    if rows:
+        db.execute(insert(LogLine), rows)
+    db.commit()
+    return {"accepted": len(rows), "source_id": str(c.id)}
+
+
 @router.get("/install.sh", response_class=PlainTextResponse)
 def install_script():
     return PlainTextResponse((AGENT_DIR / "install.sh").read_text(), media_type="text/x-shellscript")
@@ -213,3 +250,13 @@ def agent_source():
 @router.get("/cloudguard-agent.service", response_class=PlainTextResponse)
 def agent_unit():
     return PlainTextResponse((AGENT_DIR / "cloudguard-agent.service").read_text(), media_type="text/plain")
+
+
+@router.get("/install.ps1", response_class=PlainTextResponse)
+def install_ps1():
+    return PlainTextResponse((AGENT_DIR / "windows" / "install.ps1").read_text(), media_type="text/plain")
+
+
+@router.get("/cloudguard-agent.ps1", response_class=PlainTextResponse)
+def agent_ps1():
+    return PlainTextResponse((AGENT_DIR / "windows" / "cloudguard-agent.ps1").read_text(), media_type="text/plain")

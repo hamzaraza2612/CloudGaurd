@@ -159,7 +159,7 @@ def explain(db: Session, alert: Alert) -> dict:
                     break
 
     # logs: error/warn lines in the window, grouped by pattern
-    log_q = select(LogLine.ts, LogLine.message, LogLine.level, Container.name).join(Container, Container.id == LogLine.container_id).where(
+    log_q = select(LogLine.ts, LogLine.message, LogLine.level, func.coalesce(Container.name, LogLine.service)).outerjoin(Container, Container.id == LogLine.container_id).where(
         LogLine.organization_id == org, LogLine.ts >= start, LogLine.ts <= end, LogLine.level.in_(("error", "warn")))
     if srv:
         log_q = log_q.where(LogLine.server_id == srv.id)

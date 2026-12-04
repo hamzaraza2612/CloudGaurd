@@ -337,6 +337,8 @@ def search_logs(
     level: str | None = Query(None, pattern="^(error|warn|info|debug)$"),
     server_id: uuid.UUID | None = None,
     container_id: uuid.UUID | None = None,
+    trace_id: str | None = Query(None, pattern="^[0-9a-f]{32}$"),
+    service: str | None = Query(None, max_length=120),
     start: datetime | None = Query(None, alias="from"),
     end: datetime | None = Query(None, alias="to"),
     before: str | None = Query(None, max_length=80, description="cursor from the previous page"),
@@ -361,6 +363,10 @@ def search_logs(
         cond.append(LogLine.server_id == server_id)
     if container_id:
         cond.append(LogLine.container_id == container_id)
+    if trace_id:
+        cond.append(LogLine.trace_id == trace_id)
+    if service:
+        cond.append(LogLine.service == service)
     page = list(cond)
     if before:
         try:
@@ -369,7 +375,7 @@ def search_logs(
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid cursor")
     rows = db.execute(
-        select(LogLine, Container.name, Server.name).join(Container, Container.id == LogLine.container_id).join(Server, Server.id == LogLine.server_id)
+        select(LogLine, Container.name, Server.name).outerjoin(Container, Container.id == LogLine.container_id).outerjoin(Server, Server.id == LogLine.server_id)
         .where(*page).order_by(LogLine.ts.desc(), LogLine.id.desc()).limit(limit + 1)
     ).all()
     more = len(rows) > limit
@@ -377,14 +383,17 @@ def search_logs(
     out = {
         "from": start, "to": end,
         "items": [{"id": r.LogLine.id, "ts": r.LogLine.ts, "stream": r.LogLine.stream, "level": r.LogLine.level, "message": r.LogLine.message,
-                   "container_id": str(r.LogLine.container_id), "container": r[1], "server_id": str(r.LogLine.server_id), "server": r[2]} for r in rows],
+                   "container_id": r.LogLine.container_id and str(r.LogLine.container_id), "container": r[1] or r.LogLine.service,
+                   "server_id": r.LogLine.server_id and str(r.LogLine.server_id), "server": r[2], "service": r.LogLine.service,
+                   "trace_id": r.LogLine.trace_id, "span_id": r.LogLine.span_id} for r in rows],
         "next_cursor": f"{rows[-1].LogLine.ts.isoformat()}_{rows[-1].LogLine.id}" if more and rows else None,
     }
     if facets:
         lv = db.execute(select(LogLine.level, func.count()).where(*cond).group_by(LogLine.level)).all()
         top = db.execute(
-            select(Container.id, Container.name, Server.name, func.count()).select_from(LogLine).join(Container, Container.id == LogLine.container_id).join(Server, Server.id == LogLine.server_id)
-            .where(*cond).group_by(Container.id, Container.name, Server.name).order_by(func.count().desc()).limit(10)
+            select(Container.id, func.coalesce(Container.name, LogLine.service), Server.name, func.count()).select_from(LogLine)
+            .outerjoin(Container, Container.id == LogLine.container_id).outerjoin(Server, Server.id == LogLine.server_id)
+            .where(*cond).group_by(Container.id, func.coalesce(Container.name, LogLine.service), Server.name).order_by(func.count().desc()).limit(10)
         ).all()
-        out["facets"] = {"levels": {(k or "none"): v for k, v in lv}, "containers": [{"id": str(i), "name": n, "server": sn, "count": c} for i, n, sn, c in top]}
+        out["facets"] = {"levels": {(k or "none"): v for k, v in lv}, "containers": [{"id": i and str(i), "name": n, "server": sn, "count": c} for i, n, sn, c in top]}
     return out

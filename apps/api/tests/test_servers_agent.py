@@ -143,3 +143,29 @@ def test_agent_v03_deep_metrics_processes_and_container_stats(owner):
     hb = a.post("/api/v1/agent/heartbeat", headers=agent_headers(cred), json={"hostname": "win", "agent_version": "0.3.0", "platform": "windows"})
     assert hb.status_code < 300
     assert owner.get(f"/api/v1/servers/{sid}").json()["platform"] == "windows"
+
+
+def test_windows_agent_protocol_event_logs_and_services(owner):
+    sid, cred = enroll(owner)
+    a = new_client()
+    h = agent_headers(cred)
+    assert "Register-ScheduledTask" in a.get("/api/v1/agent/install.ps1").text
+    assert "CgHttp" in a.get("/api/v1/agent/cloudguard-agent.ps1").text
+    now = datetime.now(UTC)
+    lines = [{"ts": now.isoformat(), "level": "error", "message": "[Service Control Manager] EventID 7031: The W3SVC service terminated unexpectedly."},
+             {"ts": now.isoformat(), "message": "[App] warning: disk almost full trace_id=4bf92f3577b34da6a3ce929d0e0e4736"}]
+    r = a.post("/api/v1/agent/logs/lines", headers=h, json={"source": "eventlog:System", "lines": lines})
+    assert r.status_code == 200 and r.json()["accepted"] == 2
+    found = owner.get("/api/v1/logs/search?q=W3SVC").json()["items"]
+    assert found and found[0]["container"] == "eventlog:System" and found[0]["level"] == "error"
+    assert owner.get("/api/v1/logs/search?trace_id=4bf92f3577b34da6a3ce929d0e0e4736").json()["items"][0]["level"] == "warn"
+    # a docker snapshot must not mark the event log source as removed
+    snapshot(cred, [])
+    srcs = owner.get(f"/api/v1/servers/{sid}/containers").json()["items"]
+    assert [c["name"] for c in srcs] == ["eventlog:System"]
+    svc = [{"kind": "windows_service", "name": "auto-start services", "ok": False, "error": "Stopped: Spooler", "data": {"stopped": 1}},
+           {"kind": "iis", "name": "W3SVC", "ok": True, "data": {"current_connections": 4, "state": "Running"}},
+           {"kind": "mssql", "name": "MSSQLSERVER", "ok": True, "data": {"user_connections": 12}}]
+    assert a.post("/api/v1/agent/services", headers=h, json={"services": svc}).status_code == 200
+    kinds = {i["kind"]: i for i in owner.get(f"/api/v1/servers/{sid}/services").json()["items"]}
+    assert kinds["windows_service"]["ok"] is False and kinds["mssql"]["data"]["user_connections"] == 12

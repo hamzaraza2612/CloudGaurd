@@ -68,6 +68,16 @@ def install_command(token: str) -> str:
     return f"curl -fsSL {base}/api/v1/agent/install.sh | sudo bash -s -- --url {base} --token {token}"
 
 
+def windows_install_command(token: str) -> str:
+    base = get_settings().agent_url
+    return f"& ([scriptblock]::Create((irm {base}/api/v1/agent/install.ps1))) -Url {base} -Token {token}"
+
+
+def kubernetes_install_command(token: str) -> str:
+    base = get_settings().agent_url
+    return f"curl -fsSL {base}/api/v1/agent/kubernetes.yaml | sed 's/CLOUDGUARD_TOKEN_HERE/{token}/' | kubectl apply -f -"
+
+
 @router.post("/servers/enrollment-tokens", status_code=201)
 def create_enrollment_token(body: EnrollTokenIn, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
     ratelimit.enforce(request, "enroll-token", 30, str(ctx.org_id))
@@ -80,7 +90,8 @@ def create_enrollment_token(body: EnrollTokenIn, request: Request, ctx: OrgCtx =
     audit.record(db, "server.enrollment_token_created", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="enrollment_token", resource_id=tok.id)
     db.commit()
     # The raw token is returned exactly once.
-    return {"id": str(tok.id), "token": raw, "expires_at": tok.expires_at, "install_command": install_command(raw), "api_url": get_settings().agent_url}
+    return {"id": str(tok.id), "token": raw, "expires_at": tok.expires_at, "install_command": install_command(raw),
+            "windows_install_command": windows_install_command(raw), "kubernetes_install_command": kubernetes_install_command(raw), "api_url": get_settings().agent_url}
 
 
 @router.get("/servers/enrollment-tokens/{token_id}")

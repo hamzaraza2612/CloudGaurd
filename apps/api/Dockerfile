@@ -10,6 +10,8 @@ COPY apps/api/cloudguard ./cloudguard
 COPY apps/api/migrations ./migrations
 COPY apps/api/alembic.ini ./alembic.ini
 COPY apps/agent/cloudguard_agent.py apps/agent/install.sh apps/agent/cloudguard-agent.service ./agent_dist/
+COPY apps/agent/windows ./agent_dist/windows
+COPY apps/agent/kubernetes ./agent_dist/kubernetes
 ENV CG_AGENT_DIST_DIR=/app/agent_dist
 RUN mkdir -p /var/lib/cloudguard/logs && chown -R cloudguard /var/lib/cloudguard
 USER cloudguard

@@ -189,7 +189,7 @@ class MetricsBatchIn(Strict):
 
 class ServiceSampleIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    kind: Literal["mysql", "postgres", "redis", "nginx"]
+    kind: Literal["mysql", "postgres", "redis", "nginx", "windows_service", "iis", "mssql"]
     name: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.:@/ -]+$")
     ts: datetime | None = None
     ok: bool
@@ -201,9 +201,25 @@ class ServicesIn(Strict):
     services: list[ServiceSampleIn] = Field(min_length=1, max_length=50)
 
 
+class LogLineIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    ts: datetime | None = None
+    level: Literal["error", "warn", "info", "debug"] | None = None
+    message: str = Field(min_length=1, max_length=8000)
+
+
+class LogLinesIn(Strict):
+    """Lines from a non-Docker source on the host (Windows Event Log, a log file)."""
+
+    source: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.:@/ -]+$")
+    lines: list[LogLineIn] = Field(min_length=1, max_length=1000)
+
+
 class ContainerIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
     docker_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
+    kind: Literal["docker", "pod"] = "docker"
+    namespace: str | None = Field(default=None, max_length=120)
     name: str = Field(max_length=255)
     image: str | None = Field(default=None, max_length=500)
     state: str = Field(max_length=32)
