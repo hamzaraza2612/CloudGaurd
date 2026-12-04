@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useState } from "react";
+import { Explainer } from "@/components/Explainer";
 import { Button, Card, ErrorBox, PageHeader, Spinner, Status } from "@/components/ui";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
@@ -28,6 +29,8 @@ export default function AlertDetail() {
             <dt className="text-zinc-500">State</dt><dd><Status value={a.state} /></dd>
             <dt className="text-zinc-500">Severity</dt><dd><Status value={a.severity} /></dd>
             <dt className="text-zinc-500">Server</dt><dd>{a.server_id ? <Link className="text-brand hover:underline" href={`/servers/${a.server_id}`}>{a.server_name}</Link> : "—"}</dd>
+            {a.monitor_id && <><dt className="text-zinc-500">Monitor</dt><dd><Link className="text-brand hover:underline" href={`/uptime/${a.monitor_id}`}>Open monitor</Link></dd></>}
+            {a.service && <><dt className="text-zinc-500">Service</dt><dd><Link className="text-brand hover:underline" href={`/apm/${encodeURIComponent(a.service)}`}>{a.service}</Link></dd></>}
             <dt className="text-zinc-500">Value / threshold</dt><dd>{a.value ?? "—"} / {a.threshold ?? "—"}</dd>
             <dt className="text-zinc-500">Triggered</dt><dd>{dt(a.triggered_at, tz)}</dd>
             <dt className="text-zinc-500">Acknowledged</dt><dd>{a.acknowledged_at ? `${dt(a.acknowledged_at, tz)} by ${a.acknowledged_by}` : "—"}</dd>
@@ -40,6 +43,7 @@ export default function AlertDetail() {
           </ol>
         </Card>
       </div>
+      <div className="mt-4"><Explainer alertId={id} tz={tz} canRunAi={can("operator")} /></div>
     </>
   );
 }

@@ -12,7 +12,12 @@ import { cx, Spinner } from "./ui";
 const NAV = [
   { href: "/dashboard", label: "Overview" },
   { href: "/servers", label: "Servers" },
+  { href: "/uptime", label: "Uptime" },
+  { href: "/apm", label: "APM" },
+  { href: "/errors", label: "Errors" },
+  { href: "/logs", label: "Log search" },
   { href: "/alerts", label: "Alerts" },
+  { href: "/channels", label: "Alert channels" },
   { href: "/team", label: "Team" },
   { href: "/billing", label: "Subscription" },
   { href: "/settings", label: "Settings" },
@@ -79,7 +84,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="hidden px-2 pb-4 pt-1 md:block"><Logo dark /></div>
         <nav aria-label="Main" className="grid gap-0.5">
           {nav.map((n) => {
-            const on = path === n.href || path.startsWith(n.href + "/") || (n.href === "/servers" && path.startsWith("/containers"));
+            const on = path === n.href || path.startsWith(n.href + "/") || (n.href === "/servers" && path.startsWith("/containers")) || (n.href === "/apm" && path.startsWith("/traces"));
             return <Link key={n.href} href={n.href} aria-current={on ? "page" : undefined} className={cx("rounded-lg px-3 py-2.5 text-sm", on ? "bg-brand font-semibold text-white" : "hover:bg-white/10")}>{n.label}</Link>;
           })}
         </nav>

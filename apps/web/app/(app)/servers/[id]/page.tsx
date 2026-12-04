@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useState } from "react";
 import { LineChart } from "@/components/LineChart";
+import { ServerEvents, ServerServices } from "@/components/ServerExtras";
 import { Button, Card, Confirm, ErrorBox, Input, LinkButton, Meter, Notice, PageHeader, Pill, Spinner, Stat, Status, Table, cx } from "@/components/ui";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
@@ -107,6 +108,10 @@ export default function ServerDetail() {
           {can("admin") && <Button className="mt-3" variant="secondary" onClick={() => act(() => api(`/servers/${id}/log-collection`, { method: "PATCH", body: { enabled: !s.log_collection_enabled } }))}>{s.log_collection_enabled ? "Disable for this server" : "Enable for this server"}</Button>}
           <p className="mt-3 text-sm"><Link className="text-brand hover:underline" href={`/alerts?server_id=${id}`}>Alerts for this server</Link></p>
         </Card>
+      </div>
+      <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ServerServices serverId={id} />
+        <ServerEvents serverId={id} tz={tz} />
       </div>
       <Confirm open={confirm === "disable"} title="Disable monitoring?" body="The agent's data will be rejected until you enable the server again. The credential stays valid." confirmLabel="Disable" onClose={() => setConfirm(null)} onConfirm={() => act(() => api(`/servers/${id}`, { method: "PATCH", body: { status: "disabled" } }))} />
       <Confirm open={confirm === "revoke"} title="Revoke agent credential?" body="The agent on this host stops working immediately and cannot be re-enabled. History stays visible. To monitor the host again, enroll it with a new token." confirmLabel="Revoke" onClose={() => setConfirm(null)} onConfirm={() => act(() => api(`/servers/${id}/revoke`, { method: "POST" }))} />
