@@ -12,6 +12,47 @@ const ACTION_LABELS: Record<string, string> = {
   "member.role_changed": "Member role changed", "server.enrollment_token_created": "Install token created", "auth.logout": "Sign-out", "auth.login": "Sign-in", "organization.created": "Organization created", "logs.collection_changed": "Log collection changed",
 };
 
+function Tile({ href, title, value, sub, tone }: { href: string; title: string; value: string; sub: string; tone?: "red" | "amber" | "green" }) {
+  const c = tone === "red" ? "text-red-600 dark:text-red-400" : tone === "amber" ? "text-amber-600" : tone === "green" ? "text-brand dark:text-brand-bright" : "";
+  return (
+    <Link href={href} className="block min-w-0 rounded-xl border border-zinc-200 bg-white p-4 hover:border-brand dark:border-zinc-800 dark:bg-zinc-900">
+      <div className="text-xs font-medium text-zinc-500">{title}</div>
+      <div className={`mt-1 truncate text-xl font-bold tabular-nums ${c}`}>{value}</div>
+      <div className="mt-0.5 truncate text-xs text-zinc-500">{sub}</div>
+    </Link>
+  );
+}
+
+/** One row across every signal: applications, websites, SLOs and uptime checks. */
+function Signals() {
+  const apm = useApi<any>("/apm/services?minutes=60", 30000);
+  const rum = useApi<any>("/rum/apps?minutes=1440", 60000);
+  const slo = useApi<any>("/slos", 60000);
+  const mon = useApi<any>("/monitors", 30000);
+  const svcs: any[] = apm.data?.items || [];
+  const worst = svcs.reduce((w: any, x: any) => (!w || x.error_rate > w.error_rate ? x : w), null);
+  const apdexes = svcs.map((x) => x.apdex).filter((v) => v != null);
+  const minApdex = apdexes.length ? Math.min(...apdexes) : null;
+  const apps: any[] = rum.data?.items || [];
+  const views = apps.reduce((a, x) => a + x.page_views, 0);
+  const jsErr = apps.reduce((a, x) => a + x.errors, 0);
+  const slos: any[] = slo.data?.items || [];
+  const breached = slos.filter((x) => x.status === "breached").length, risk = slos.filter((x) => x.status === "at_risk").length;
+  const mons: any[] = mon.data?.items || [];
+  const down = mons.filter((m) => m.state === "down").length;
+  return (
+    <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <Tile href="/apm" title="Applications (1h)" value={svcs.length ? `${svcs.length} service${svcs.length > 1 ? "s" : ""}` : "Not connected"}
+        sub={worst ? `apdex ${minApdex != null ? minApdex.toFixed(2) : "—"} · worst errors ${worst.error_rate}% (${worst.service})` : "Connect an app with OpenTelemetry"}
+        tone={worst && worst.error_rate >= 5 ? "red" : worst && worst.error_rate >= 1 ? "amber" : svcs.length ? "green" : undefined} />
+      <Tile href="/browser" title="Browser (24h)" value={apps.length ? `${views.toLocaleString()} views` : "Not connected"} sub={apps.length ? `${apps.length} site${apps.length > 1 ? "s" : ""} · ${jsErr} JS errors` : "Add the browser script"} tone={jsErr ? "amber" : undefined} />
+      <Tile href="/slos" title="SLOs" value={slos.length ? (breached ? `${breached} breached` : risk ? `${risk} at risk` : "All healthy") : "None yet"} sub={slos.length ? `${slos.length} objective${slos.length > 1 ? "s" : ""}` : "Set a reliability target"}
+        tone={breached ? "red" : risk ? "amber" : slos.length ? "green" : undefined} />
+      <Tile href="/uptime" title="Uptime checks" value={mons.length ? (down ? `${down} down` : "All up") : "None yet"} sub={mons.length ? `${mons.length} monitor${mons.length > 1 ? "s" : ""}` : "Watch a URL or port"} tone={down ? "red" : mons.length ? "green" : undefined} />
+    </div>
+  );
+}
+
 export default function Dashboard() {
   const { can, tz } = useSession();
   const d = useApi<any>("/dashboard", 15000);
@@ -23,9 +64,10 @@ export default function Dashboard() {
   return (
     <>
       <PageHeader title="Overview" subtitle={d.updatedAt ? `Updated ${ago(new Date(d.updatedAt).toISOString())}` : undefined} actions={can("admin") && <LinkButton href="/servers/new">+ Add server</LinkButton>} />
+      <Signals />
       {x.servers.total === 0 ? (
         <Empty title="Add your first server" action={can("admin") ? <LinkButton href="/servers/new">Add a server</LinkButton> : undefined}>
-          Install the CloudGuard agent on a Linux server with one command. Metrics, Docker containers and their logs appear here within a minute.
+          Install the CloudGuard agent on a Linux or Windows server, or a Kubernetes cluster, with one command. Metrics, Docker containers and their logs appear here within a minute.
           {!can("admin") && <p className="mt-2">Ask an admin of your organization to add a server.</p>}
         </Empty>
       ) : (

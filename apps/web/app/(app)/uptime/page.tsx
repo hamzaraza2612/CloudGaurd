@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { Button, Card, Empty, ErrorBox, Field, Input, Notice, PageHeader, Pill, Select, Spinner, Status, Table } from "@/components/ui";
+import { Button, Card, Empty, ErrorBox, Field, Input, Notice, PageHeader, Pill, Spinner, Status, Table } from "@/components/ui";
+import { MonitorForm } from "@/components/MonitorForm";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
 import { ago, dt } from "@/lib/format";
@@ -20,7 +21,6 @@ export default function Uptime() {
   const { can, tz } = useSession();
   const mons = useApi<any>("/monitors", 20000);
   const page = useApi<any>("/status-page");
-  const [kind, setKind] = useState("http");
   const [show, setShow] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const [saved, setSaved] = useState("");
@@ -35,35 +35,10 @@ export default function Uptime() {
       <ErrorBox error={err} />
       {show && admin && (
         <Card title="New monitor" className="mb-4">
-          <form className="grid gap-3 md:grid-cols-3" onSubmit={async (e) => {
-            e.preventDefault();
-            const f = new FormData(e.currentTarget);
+          <MonitorForm submitLabel="Create monitor" onSubmit={async (body) => {
             setErr(null);
-            try {
-              await api("/monitors", { method: "POST", body: {
-                name: f.get("name"), kind, target: f.get("target"), method: kind === "http" ? f.get("method") : "GET",
-                expected_status: kind === "http" ? f.get("expected") : "200-399", keyword: kind === "http" ? f.get("keyword") || null : null,
-                interval_seconds: Number(f.get("interval")), timeout_seconds: Number(f.get("timeout")), failure_threshold: Number(f.get("failures")),
-                public: f.get("public") === "on",
-              } });
-              setShow(false);
-              mons.reload();
-            } catch (x) { setErr(x); }
-          }}>
-            <Field label="Name"><Input id="mon-name" name="name" required maxLength={120} placeholder="Website" /></Field>
-            <Field label="Type"><Select id="mon-kind" value={kind} onChange={(e) => setKind(e.target.value)}><option value="http">HTTP(S) URL</option><option value="tcp">TCP port</option></Select></Field>
-            <Field label={kind === "http" ? "URL" : "Host:port"}><Input id="mon-target" name="target" required placeholder={kind === "http" ? "https://example.com/health" : "db.example.com:5432"} /></Field>
-            {kind === "http" && <>
-              <Field label="Method"><Select name="method" defaultValue="GET"><option>GET</option><option>HEAD</option><option>POST</option></Select></Field>
-              <Field label="Expected status" hint="e.g. 200-399, 200,301 or 2xx"><Input name="expected" defaultValue="200-399" /></Field>
-              <Field label="Must contain (optional)" hint="Text the page must include."><Input name="keyword" maxLength={200} /></Field>
-            </>}
-            <Field label="Check every"><Select name="interval" defaultValue="60"><option value="30">30 seconds</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="900">15 minutes</option></Select></Field>
-            <Field label="Timeout (seconds)"><Input name="timeout" type="number" min={1} max={60} defaultValue={10} /></Field>
-            <Field label="Down after failed checks"><Input name="failures" type="number" min={1} max={10} defaultValue={2} /></Field>
-            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="public" defaultChecked className="h-4 w-4" /> Show on the public status page</label>
-            <div className="md:col-span-3"><Button type="submit">Create monitor</Button></div>
-          </form>
+            try { await api("/monitors", { method: "POST", body }); setShow(false); mons.reload(); } catch (x) { setErr(x); }
+          }} />
         </Card>
       )}
       {mons.loading ? <Spinner /> : mons.error ? <ErrorBox error={mons.error} retry={mons.reload} /> : items.length === 0 ? (
@@ -77,7 +52,7 @@ export default function Uptime() {
               <tr key={m.id}>
                 <td><Link className="font-medium text-brand hover:underline" href={`/uptime/${m.id}`}>{m.name}</Link></td>
                 <td><Status value={STATE_TONE[m.state] || m.state} label={m.state} /></td>
-                <td className="max-w-[280px] truncate font-mono text-xs" title={m.target}>{m.target}</td>
+                <td className="max-w-[280px] truncate font-mono text-xs" title={m.target}>{m.kind === "multistep" ? `${m.steps?.length || 0} steps · ` : ""}{m.target}</td>
                 <td className="tabular-nums">{m.last_response_ms != null ? `${Math.round(m.last_response_ms)} ms` : "—"}</td>
                 <td className="tabular-nums">{uptimeLabel(m.uptime_24h)}</td>
                 <td className="tabular-nums">{uptimeLabel(m.uptime_30d)}</td>

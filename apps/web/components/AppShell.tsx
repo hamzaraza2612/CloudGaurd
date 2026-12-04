@@ -6,22 +6,18 @@ import { ReactNode, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { ago } from "@/lib/format";
+import { ThemeToggle, TimePicker } from "./prefs";
 import { useSession } from "./session";
 import { cx, Spinner } from "./ui";
 
-const NAV = [
-  { href: "/dashboard", label: "Overview" },
-  { href: "/servers", label: "Servers" },
-  { href: "/uptime", label: "Uptime" },
-  { href: "/apm", label: "APM" },
-  { href: "/errors", label: "Errors" },
-  { href: "/logs", label: "Log search" },
-  { href: "/alerts", label: "Alerts" },
-  { href: "/channels", label: "Alert channels" },
-  { href: "/team", label: "Team" },
-  { href: "/billing", label: "Subscription" },
-  { href: "/settings", label: "Settings" },
-  { href: "/help", label: "Help & install" },
+type NavItem = { href: string; label: string };
+const NAV: { group?: string; items: NavItem[] }[] = [
+  { items: [{ href: "/dashboard", label: "Overview" }] },
+  { group: "Infrastructure", items: [{ href: "/servers", label: "Servers & clusters" }, { href: "/uptime", label: "Uptime & checks" }] },
+  { group: "Applications", items: [{ href: "/apm", label: "APM services" }, { href: "/apm/map", label: "Service map" }, { href: "/errors", label: "Errors" }, { href: "/browser", label: "Browser (RUM)" }] },
+  { group: "Explore", items: [{ href: "/logs", label: "Logs" }, { href: "/query", label: "Query" }, { href: "/dashboards", label: "Dashboards" }, { href: "/slos", label: "SLOs" }] },
+  { group: "Alerting", items: [{ href: "/alerts", label: "Alerts" }, { href: "/channels", label: "Alert channels" }] },
+  { group: "Account", items: [{ href: "/team", label: "Team" }, { href: "/billing", label: "Subscription" }, { href: "/settings", label: "Settings" }, { href: "/help", label: "Help & install" }] },
 ];
 
 export function Logo({ dark = false }: { dark?: boolean }) {
@@ -76,17 +72,28 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [me, router]);
   if (!me || !me.active_organization) return <div className="p-8"><Spinner /></div>;
   const org = me.active_organization;
-  const nav = me.user.is_platform_admin ? [...NAV, { href: "/admin", label: "Platform admin" }] : NAV;
+  const nav = me.user.is_platform_admin ? [...NAV, { group: "Platform", items: [{ href: "/admin", label: "Platform admin" }] }] : NAV;
+  const allHrefs = nav.flatMap((g) => g.items.map((i) => i.href));
+  // most specific match wins, so /apm/map does not also light up /apm
+  const active = (href: string) => {
+    const hit = path === href || path.startsWith(href + "/") || (href === "/servers" && path.startsWith("/containers")) || (href === "/apm" && path.startsWith("/traces"));
+    return hit && !allHrefs.some((h) => h !== href && h.startsWith(href + "/") && (path === h || path.startsWith(h + "/")));
+  };
 
   return (
     <div className="min-h-screen md:grid md:grid-cols-[230px_minmax(0,1fr)]">
-      <aside className={cx("bg-ink text-zinc-100 md:sticky md:top-0 md:flex md:h-screen md:flex-col md:p-3", menu ? "block p-3" : "hidden")}>
+      <aside className={cx("bg-[#0a0e16] text-zinc-100 dark:border-r dark:border-zinc-800 md:sticky md:top-0 md:flex md:h-screen md:flex-col md:p-3", menu ? "block p-3" : "hidden")}>
         <div className="hidden px-2 pb-4 pt-1 md:block"><Logo dark /></div>
-        <nav aria-label="Main" className="grid gap-0.5">
-          {nav.map((n) => {
-            const on = path === n.href || path.startsWith(n.href + "/") || (n.href === "/servers" && path.startsWith("/containers")) || (n.href === "/apm" && path.startsWith("/traces"));
-            return <Link key={n.href} href={n.href} aria-current={on ? "page" : undefined} className={cx("rounded-lg px-3 py-2.5 text-sm", on ? "bg-brand font-semibold text-white" : "hover:bg-white/10")}>{n.label}</Link>;
-          })}
+        <nav aria-label="Main" className="grid gap-3 overflow-y-auto">
+          {nav.map((g, gi) => (
+            <div key={gi} className="grid gap-0.5">
+              {g.group && <div className="px-3 pb-0.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">{g.group}</div>}
+              {g.items.map((n) => {
+                const on = active(n.href);
+                return <Link key={n.href} href={n.href} aria-current={on ? "page" : undefined} className={cx("rounded-lg px-3 py-2 text-sm", on ? "bg-brand font-semibold text-white" : "text-zinc-200 hover:bg-white/10")}>{n.label}</Link>;
+              })}
+            </div>
+          ))}
         </nav>
         <div className="mt-auto pt-4">
           {me.organizations.length > 1 ? (
@@ -110,6 +117,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span className="md:hidden"><Logo /></span>
           </div>
           <div className="flex items-center gap-1">
+            <TimePicker className="mr-1 hidden lg:flex" />
+            <ThemeToggle />
             <Bell />
             <Link href="/profile" className="hidden max-w-[40vw] truncate sm:block rounded-lg px-2 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800">{me.user.name || me.user.email}</Link>
             <button className="rounded-lg px-2 py-2 text-sm text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={async () => { await api("/auth/logout", { method: "POST" }).catch(() => {}); window.location.href = "/signin"; }}>Sign out</button>
@@ -120,7 +129,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             Please verify your email address. <button className="font-semibold underline" onClick={() => api("/auth/resend-verification", { method: "POST" })}>Resend link</button>
           </div>
         )}
-        <main className="mx-auto max-w-[1240px] px-4 py-6 md:px-6">{children}</main>
+        <div className="border-b border-zinc-200 px-4 py-2 lg:hidden dark:border-zinc-800"><TimePicker className="w-fit" /></div>
+        <main className="mx-auto max-w-[1320px] px-4 py-6 md:px-6">{children}</main>
       </div>
     </div>
   );

@@ -471,7 +471,8 @@ def error_detail(error_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Sessio
     hits = db.execute(select(b, func.count()).where(
         Span.organization_id == ctx.org_id, Span.service == e.service, Span.start_ts >= since, Span.error.is_(True),
         Span.events.is_not(None), cast(Span.events, Text).contains(e.exc_type)).group_by(b).order_by(b)).all()
-    return {**_err_out(e), "stacktrace": e.stacktrace, "resolved_at": e.resolved_at, "hourly": [{"t": t, "count": n} for t, n in hits]}
+    logs = _trace_logs(db, ctx.org_id, e.last_trace_id, e.last_seen_at) if e.last_trace_id else []
+    return {**_err_out(e), "stacktrace": e.stacktrace, "resolved_at": e.resolved_at, "hourly": [{"t": t, "count": n} for t, n in hits], "logs": logs}
 
 
 @router.patch("/api/v1/apm/errors/{error_id}")

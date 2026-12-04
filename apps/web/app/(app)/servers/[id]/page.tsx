@@ -3,23 +3,21 @@
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useState } from "react";
-import { LineChart } from "@/components/LineChart";
+import { ContainerUsage, Interfaces, Processes, ServerCharts } from "@/components/ServerDeep";
 import { ServerEvents, ServerServices } from "@/components/ServerExtras";
-import { Button, Card, Confirm, ErrorBox, Input, LinkButton, Meter, Notice, PageHeader, Pill, Spinner, Stat, Status, Table, cx } from "@/components/ui";
+import { Button, Card, Confirm, ErrorBox, Input, LinkButton, Notice, PageHeader, Pill, Spinner, Stat, Status, cx } from "@/components/ui";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
 import { ago, bytes, dt, duration, pct } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 
-const RANGES = ["1h", "6h", "24h", "7d"] as const;
+const PLATFORM: Record<string, string> = { linux: "Linux", windows: "Windows", kubernetes: "Kubernetes cluster" };
 
 export default function ServerDetail() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const { can, tz } = useSession();
-  const [range, setRange] = useState<(typeof RANGES)[number]>("6h");
   const srv = useApi<any>(`/servers/${id}`, 15000);
-  const m = useApi<any>(`/servers/${id}/metrics?range=${range}`, 30000);
   const [confirm, setConfirm] = useState<null | "revoke" | "delete" | "disable">(null);
   const [rename, setRename] = useState<string | null>(null);
   const [err, setErr] = useState<unknown>(null);
@@ -30,17 +28,17 @@ export default function ServerDetail() {
   const l = s.latest;
   const live = s.connection === "online";
   const stale = l && (Date.now() - new Date(l.ts).getTime()) / 1000 > s.offline_after_seconds;
-  const pts = (k: string) => (m.data?.points || []).map((p: any) => ({ ts: p.ts, v: p[k] }));
+  const k8s = s.platform === "kubernetes";
   const act = async (fn: () => Promise<any>) => { setErr(null); try { await fn(); await srv.reload(); } catch (e) { setErr(e); } };
 
   return (
     <>
       <PageHeader
         crumbs={[{ href: "/servers", label: "Servers" }, { label: s.name }]}
-        title={<span className="flex flex-wrap items-center gap-3">{s.name} <Status value={s.connection} /></span>}
+        title={<span className="flex flex-wrap items-center gap-3">{s.name} <Status value={s.connection} /><Pill>{PLATFORM[s.platform] || s.platform}</Pill></span>}
         subtitle={`${s.hostname || "unknown host"} · last heartbeat ${ago(s.last_seen_at)} · agent ${s.agent_version || "—"}`}
         actions={<>
-          <LinkButton href={`/servers/${id}/containers`}>Containers{s.docker_available ? ` (${s.container_count})` : ""}</LinkButton>
+          <LinkButton href={`/servers/${id}/containers`}>{k8s ? "Pods" : s.platform === "windows" ? "Event log sources" : "Containers"}{s.docker_available ? ` (${s.container_count})` : ""}</LinkButton>
           {can("admin") && s.status !== "revoked" && <>
             <Button variant="secondary" onClick={() => setRename(s.name)}>Rename</Button>
             {s.status === "disabled" ? <Button variant="secondary" onClick={() => act(() => api(`/servers/${id}`, { method: "PATCH", body: { status: "active" } }))}>Enable</Button>
@@ -62,32 +60,22 @@ export default function ServerDetail() {
           </form>
         </Card>
       )}
-      <div className={cx("mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6", stale && "opacity-60")}>
-        <Stat label="CPU" value={live ? pct(l?.cpu_percent) : "—"} />
+      <div className={cx("mb-5 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8", stale && "opacity-60")}>
+        <Stat label="CPU" value={live ? pct(l?.cpu_percent) : "—"} sub={l?.cores?.length ? `${l.cores.length} cores` : undefined} />
         <Stat label="Memory" value={pct(l?.mem_percent)} sub={l ? `${bytes(l.mem_used)} of ${bytes(l.mem_total)}` : undefined} />
+        <Stat label={s.platform === "windows" ? "Page file" : "Swap"} value={l?.swap_total ? pct((100 * l.swap_used) / l.swap_total) : pct(l?.swap_percent)} sub={l?.swap_total ? `${bytes(l.swap_used)} of ${bytes(l.swap_total)}` : undefined} />
         <Stat label="Disk (fullest)" value={pct(l?.disk_percent_max)} />
-        <Stat label="Load 1 / 5 / 15" value={l ? `${l.load1}` : "—"} sub={l ? `${l.load5} / ${l.load15}` : undefined} />
-        <Stat label="Uptime" value={duration(l?.uptime_seconds)} />
+        <Stat label={s.platform === "linux" ? "Load 1 / 5 / 15" : "Processes"} value={s.platform === "linux" ? (l ? `${l.load1}` : "—") : String(l?.procs_total ?? "—")} sub={s.platform === "linux" && l ? `${l.load5} / ${l.load15}` : k8s ? "pods" : undefined} />
         <Stat label="Network" value={l?.net_rx_rate != null ? `${bytes(l.net_rx_rate)}/s` : "—"} sub={l?.net_tx_rate != null ? `↑ ${bytes(l.net_tx_rate)}/s` : "receive / send"} />
+        <Stat label="TCP established" value={l?.tcp?.established != null ? String(l.tcp.established) : "—"} sub={l?.tcp ? `${l.tcp.time_wait ?? 0} time-wait` : undefined} />
+        <Stat label="Uptime" value={duration(l?.uptime_seconds)} sub={l?.procs_total != null && s.platform === "linux" ? `${l.procs_total} processes` : undefined} />
       </div>
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <span className="text-sm text-zinc-500">Range</span>
-        {RANGES.map((r) => <Button key={r} variant={r === range ? "primary" : "secondary"} className="min-h-9 px-3" onClick={() => setRange(r)}>{r}</Button>)}
-        <span className="text-xs text-zinc-500">Times shown in {tz}{l ? ` · latest sample ${dt(l.ts, tz)}` : ""}</span>
-      </div>
-      {m.error && <ErrorBox error={m.error} />}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {[["CPU %", "cpu_percent"], ["Memory %", "mem_percent"], ["Disk % (fullest)", "disk_percent"], ["Load (1 min)", "load1"]].map(([t, k]) => (
-          <Card key={k} title={t}>{m.loading ? <Spinner /> : <LineChart points={pts(k)} max={k === "load1" ? undefined : 100} unit={k === "load1" ? "" : "%"} tz={tz} bucketSeconds={m.data.bucket_seconds} />}</Card>
-        ))}
-        <Card title="Network receive (bytes/s)">{m.loading ? <Spinner /> : <LineChart points={pts("net_rx_rate")} unit="B/s" tz={tz} bucketSeconds={m.data.bucket_seconds} />}</Card>
-        <Card title="Filesystems">
-          {(l?.disks || []).length === 0 ? <p className="text-sm text-zinc-500">No filesystem data yet.</p> : (
-            <Table head={["Mount", "Type", "Used", "Size", ""]}>
-              {l.disks.map((d: any) => <tr key={d.mount}><td className="font-mono text-xs">{d.mount}</td><td>{d.fstype}</td><td className="tabular-nums">{pct(d.percent)}</td><td className="whitespace-nowrap">{bytes(d.total)}</td><td className="w-28"><Meter value={d.percent} /></td></tr>)}
-            </Table>
-          )}
-        </Card>
+      <p className="mb-3 text-xs text-zinc-500">Time range is set at the top of the page · times in {tz}{l ? ` · latest sample ${dt(l.ts, tz)}` : ""}</p>
+      <ServerCharts serverId={id} tz={tz} latest={l} platform={s.platform} />
+      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
+        {!k8s && <Processes serverId={id} />}
+        <ContainerUsage serverId={id} pods={k8s} />
+        <Interfaces latest={l} />
       </div>
       <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card title="Host">

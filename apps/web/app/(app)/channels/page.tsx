@@ -23,6 +23,7 @@ export default function Channels() {
   const [msg, setMsg] = useState("");
   const [del, setDel] = useState<any>(null);
   const [busy, setBusy] = useState("");
+  const [edit, setEdit] = useState<any>(null);
   const admin = can("admin");
   return (
     <>
@@ -46,10 +47,40 @@ export default function Channels() {
                 <td><input type="checkbox" aria-label="Enabled" disabled={!admin} checked={c.enabled} onChange={async (e) => { try { await api(`/notification-channels/${c.id}`, { method: "PATCH", body: { enabled: e.target.checked } }); ch.reload(); } catch (x) { setErr(x); } }} className="h-4 w-4" /></td>
                 <td className="whitespace-nowrap">{admin && <>
                   <Button variant="ghost" disabled={busy === c.id} onClick={async () => { setBusy(c.id); setErr(null); setMsg(""); try { await api(`/notification-channels/${c.id}/test`, { method: "POST" }); setMsg(`Test message sent to ${c.name}.`); } catch (x) { setErr(x); } finally { setBusy(""); ch.reload(); } }}>{busy === c.id ? "Sending…" : "Send test"}</Button>
+                  <Button variant="ghost" onClick={() => setEdit(edit?.id === c.id ? null : c)}>Edit</Button>
                   <Button variant="ghost" onClick={() => setDel(c)}>Delete</Button></>}</td>
               </tr>
             ))}
           </Table>
+        </Card>
+      )}
+      {admin && edit && (
+        <Card className="mb-4" title={`Edit ${edit.name}`}>
+          <form key={edit.id} className="grid gap-3 md:grid-cols-3" onSubmit={async (e) => {
+            e.preventDefault();
+            const f = new FormData(e.currentTarget);
+            const config: Record<string, string> = {};
+            for (const [k] of KINDS[edit.kind]?.fields || []) config[k] = String(f.get(k) || "").trim();
+            setErr(null); setMsg("");
+            try {
+              await api(`/notification-channels/${edit.id}`, { method: "PATCH", body: { name: f.get("name"), config, min_severity: f.get("sev"), notify_resolved: f.get("resolved") === "on" } });
+              setMsg("Channel saved."); setEdit(null); ch.reload();
+            } catch (x) { setErr(x); }
+          }}>
+            <Field label="Name"><Input name="name" required maxLength={120} defaultValue={edit.name} /></Field>
+            <Field label="Minimum severity"><Select name="sev" defaultValue={edit.min_severity}><option value="info">Info and above</option><option value="warning">Warning and above</option><option value="critical">Critical only</option></Select></Field>
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="resolved" defaultChecked={edit.notify_resolved} className="h-4 w-4" /> Also send when resolved</label>
+            {(KINDS[edit.kind]?.fields || []).map(([k, label, ph, flagged]) => {
+              // the API masks secret values; a masked value must never be sent back
+              const secret = flagged || /…|••••/.test(String(edit.config?.[k] ?? ""));
+              return (
+              <Field key={k} label={label} hint={secret ? "Leave empty to keep the saved value." : undefined}>
+                <Input name={k} type={secret ? "password" : "text"} autoComplete="off" placeholder={secret ? "unchanged" : ph} defaultValue={secret ? "" : String(edit.config?.[k] ?? "")} />
+              </Field>
+              );
+            })}
+            <div className="flex gap-2 md:col-span-3"><Button type="submit">Save</Button><Button type="button" variant="ghost" onClick={() => setEdit(null)}>Cancel</Button></div>
+          </form>
         </Card>
       )}
       {admin && (

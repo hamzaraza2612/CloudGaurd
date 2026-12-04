@@ -5,12 +5,16 @@ import { ago, dt } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { Card, Pill, Status, Table } from "./ui";
 
-const KIND: Record<string, string> = { mysql: "MySQL", postgres: "PostgreSQL", redis: "Redis", nginx: "Nginx" };
+const KIND: Record<string, string> = { mysql: "MySQL", postgres: "PostgreSQL", redis: "Redis", nginx: "Nginx", windows_service: "Windows services", iis: "IIS", mssql: "SQL Server", k8s_node: "Node" };
 const KEYS: Record<string, [string, string][]> = {
   mysql: [["connections", "Connections"], ["max_connections", "Max"], ["queries_per_sec", "Queries/s"], ["slow_queries_per_min", "Slow/min"], ["buffer_pool_hit_percent", "Buffer hit %"]],
   postgres: [["connections", "Connections"], ["max_connections", "Max"], ["commits_per_sec", "Commits/s"], ["cache_hit_percent", "Cache hit %"], ["longest_query_seconds", "Longest query s"]],
   redis: [["connected_clients", "Clients"], ["used_memory_bytes", "Memory (bytes)"], ["ops_per_sec", "Ops/s"], ["hit_rate_percent", "Hit %"], ["evicted_keys", "Evicted"]],
   nginx: [["active_connections", "Active"], ["requests_per_sec", "Req/s"], ["reading", "Reading"], ["writing", "Writing"], ["waiting", "Waiting"]],
+  windows_service: [["auto_total", "Auto-start"], ["running", "Running"], ["stopped", "Stopped (should run)"]],
+  iis: [["current_connections", "Connections"], ["requests_per_sec", "Req/s"], ["aspnet_requests_per_sec", "ASP.NET req/s"], ["aspnet_errors_per_sec", "ASP.NET errors/s"], ["not_found_errors_per_sec", "404/s"]],
+  mssql: [["user_connections", "Connections"], ["batch_requests_per_sec", "Batches/s"], ["processes_blocked", "Blocked"], ["deadlocks_per_sec", "Deadlocks/s"], ["page_life_expectancy", "Page life (s)"]],
+  k8s_node: [["cpu_percent", "CPU %"], ["mem_percent", "Memory %"], ["pods", "Pods"], ["cpu_cores", "Cores"], ["kubelet", "Kubelet"]],
 };
 
 function fmt(v: unknown) {
@@ -22,7 +26,7 @@ export function ServerServices({ serverId }: { serverId: string }) {
   const s = useApi<any>(`/servers/${serverId}/services`, 30000);
   const items: any[] = s.data?.items || [];
   return (
-    <Card title="Databases and services">
+    <Card title={items.some((i) => i.kind === "k8s_node") ? "Nodes" : "Databases and services"}>
       {items.length === 0 ? (
         <p className="text-sm text-zinc-500">No services monitored. On the server run <code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">sudo cloudguard-agent service-add</code> to add MySQL, PostgreSQL, Redis or Nginx.</p>
       ) : (

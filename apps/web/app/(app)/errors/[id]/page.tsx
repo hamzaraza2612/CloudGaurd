@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 import { Button, Card, ErrorBox, PageHeader, Spinner, Stat, Status } from "@/components/ui";
+import { LogLines } from "@/components/LogLines";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
 import { ago, dt } from "@/lib/format";
@@ -54,6 +55,7 @@ export default function ErrorDetail() {
           </dl>
         </Card>
       </div>
+      <Card className="mt-4" title="Logs from the latest trace"><LogLines logs={x.logs || []} tz={tz} /></Card>
     </>
   );
 }

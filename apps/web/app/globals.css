@@ -2,6 +2,7 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { color-scheme: light dark; }
+:root { color-scheme: light; --z400: 139 150 168; --z500: 91 101 118; --z600: 71 84 103; }
+.dark { color-scheme: dark; --z400: 139 150 168; --z500: 149 161 179; --z600: 174 184 199; }
 body { @apply bg-zinc-50 text-ink antialiased dark:bg-zinc-950 dark:text-zinc-100; }
-a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #00a862; outline-offset: 2px; }
+a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #00a862; outline-offset: 2px; }

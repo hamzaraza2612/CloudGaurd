@@ -7,7 +7,7 @@ export default function Help() {
     <>
       <PageHeader title="Help and installation" />
       <div className="grid max-w-4xl gap-4 text-sm leading-relaxed">
-        <Card title="Install the agent">
+        <Card title="Install the agent on Linux">
           <ol className="list-decimal space-y-1 pl-5">
             <li>Go to <b>Servers → Add server</b> and generate an install command. The token is single-use and expires.</li>
             <li>Run it on the Linux host as root. It creates a <code>cloudguard-agent</code> system user, installs the agent to <code>/opt/cloudguard-agent</code>, writes <code>/etc/cloudguard/agent.json</code> (mode 640) and starts the systemd service.</li>
@@ -17,7 +17,29 @@ export default function Help() {
           <p className="mt-2">Check the agent:</p>
           <pre className={pre}>{"systemctl status cloudguard-agent\njournalctl -u cloudguard-agent -f\nsudo -u cloudguard-agent python3 /opt/cloudguard-agent/cloudguard_agent.py status"}</pre>
         </Card>
-        <Card title="Uninstall">
+        <Card title="Windows servers">
+          <ol className="list-decimal space-y-1 pl-5">
+            <li>Go to <b>Servers → Add server</b>, pick the <b>Windows</b> tab and copy the PowerShell command.</li>
+            <li>Run it in PowerShell <b>as Administrator</b>. It installs to <code>C:\Program Files\CloudGuard</code>, keeps its credential in <code>C:\ProgramData\CloudGuard</code> (readable only by SYSTEM and Administrators) and registers the scheduled task <code>CloudGuard Agent</code>, which runs as SYSTEM at boot.</li>
+            <li>It reports CPU (user/privileged), per-core load, memory and page file, every volume, disk and network throughput, TCP connections, the busiest processes, Windows services that should be running, IIS sites and SQL Server, and Error/Critical entries from the System and Application event logs.</li>
+          </ol>
+          <pre className={`${pre} mt-2`}>{"Get-ScheduledTask -TaskName 'CloudGuard Agent'\n& 'C:\\Program Files\\CloudGuard\\cloudguard-agent.ps1' status\n# uninstall\n& ([scriptblock]::Create((irm https://YOUR-CLOUDGUARD/api/v1/agent/install.ps1))) -Uninstall"}</pre>
+          <p className="mt-2">If CloudGuard uses a self-signed certificate, import it into <i>Trusted Root Certification Authorities</i> on the Windows host first.</p>
+        </Card>
+        <Card title="Kubernetes">
+          <p>Pick the <b>Kubernetes</b> tab under <b>Servers → Add server</b> and run the <code>kubectl apply</code> command. It creates the <code>cloudguard</code> namespace, a service account with read-only access to nodes, pods and metrics, and one agent pod. The cluster shows as one server: nodes under Services, pods under Containers, with CPU and memory when metrics-server is installed.</p>
+          <pre className={`${pre} mt-2`}>{"kubectl -n cloudguard logs deploy/cloudguard-agent\nkubectl delete namespace cloudguard   # uninstall"}</pre>
+        </Card>
+        <Card title="Applications (APM), browser and queries">
+          <ul className="list-disc space-y-1 pl-5">
+            <li><b>APM</b>: any language with an OpenTelemetry SDK (Python, Node.js, Java, .NET, Go, PHP, Ruby, and more). Create an ingest key under <b>APM → Connect an app</b>; send traces, metrics and logs over OTLP/HTTP to this address, or gRPC on port 4317.</li>
+            <li><b>Deployments</b>: a new <code>service.version</code> is recorded automatically, or POST to <code>/v1/deployments</code> from CI.</li>
+            <li><b>Browser</b>: add the one-line script from <b>Browser</b>. It needs HTTPS with a trusted certificate.</li>
+            <li><b>Query</b>: CGQL, e.g. <code>SELECT percentile(duration, 95) FROM Transaction FACET service TIMESERIES</code>. Save results to <b>Dashboards</b>.</li>
+            <li><b>SLOs and anomaly alerts</b>: set a target on <b>SLOs</b>, then add an <i>SLO burn</i> or <i>anomaly</i> rule under <b>Alerts → Rules</b>.</li>
+          </ul>
+        </Card>
+        <Card title="Uninstall (Linux)">
           <pre className={pre}>{"curl -fsSL https://YOUR-CLOUDGUARD/api/v1/agent/install.sh | sudo bash -s -- --uninstall"}</pre>
           <p className="mt-2">Then revoke or delete the server in CloudGuard so its credential can never be used again.</p>
         </Card>

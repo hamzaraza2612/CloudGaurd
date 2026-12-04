@@ -3,6 +3,7 @@
 import { useParams } from "next/navigation";
 import { Fragment, useState } from "react";
 import { Card, ErrorBox, PageHeader, Pill, Spinner, cx } from "@/components/ui";
+import { LogLines } from "@/components/LogLines";
 import { useSession } from "@/components/session";
 import { dt } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
@@ -68,6 +69,7 @@ export default function Trace() {
           )}
         </Card>
       </div>
+      <Card className="mt-4" title={`Logs in this trace${d.logs?.length ? ` (${d.logs.length})` : ""}`}><LogLines logs={d.logs || []} tz={tz} onSpan={setSel} /></Card>
     </>
   );
 }
