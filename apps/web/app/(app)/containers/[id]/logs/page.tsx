@@ -122,7 +122,7 @@ export default function Logs() {
             {dayInfo?.available && <span>{dayInfo.line_count.toLocaleString()} lines · {bytes(dayInfo.uncompressed_size)} · expires {dt(dayInfo.expires_at, tz)}</span>}
             {meta?.truncated && <Pill tone="amber">Some lines were dropped (volume limit)</Pill>}
             {meta?.partial && <Pill tone="red">Partial: some stored data could not be read</Pill>}
-            <label className="ml-auto flex items-center gap-1"><input type="checkbox" checked={utc} onChange={(e) => setUtc(e.target.checked)} /> Show UTC timestamps (otherwise {tz})</label>
+            {tz !== "UTC" && <label className="ml-auto flex items-center gap-1"><input type="checkbox" checked={utc} onChange={(e) => setUtc(e.target.checked)} /> Show times in UTC (instead of {tz})</label>}
           </div>
           <ErrorBox error={err} retry={() => load("reset")} />
           <div ref={box} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}

@@ -109,6 +109,10 @@ def evaluate(db: Session) -> dict:
                         counts["triggered"] += bool(_trigger(db, rule, ckey, f"Container {c.name} is {c.state} on {srv.name}", srv.id, None, c.id))
                     elif not bad:
                         _auto_resolve(db, ckey)
+                # Containers that were removed can no longer recover: close their open alerts.
+                gone = select(Container).where(Container.server_id == srv.id, Container.removed_at.is_not(None), Container.removed_at >= now - timedelta(days=1))
+                for c in db.scalars(gone):
+                    _auto_resolve(db, f"{rule.id}:{srv.id}:{c.docker_id[:24]}")
         counts["resolved_checks"] += 1
     db.commit()
     return counts

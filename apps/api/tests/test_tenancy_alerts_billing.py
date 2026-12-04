@@ -121,6 +121,11 @@ def test_container_crash_alert(db):
     snapshot(cred, [{"docker_id": "9" * 64, "name": "worker", "state": "restarting", "restart_count": 5, "log_driver": "json-file"}])
     alerting.evaluate(db)
     assert any("worker" in i["title"] for i in owner.get("/api/v1/alerts").json()["items"])
+    # container removed from the host -> its alert auto-resolves
+    snapshot(cred, [])
+    alerting.evaluate(db)
+    items = owner.get("/api/v1/alerts").json()["items"]
+    assert all(i["state"] == "resolved" for i in items if "worker" in i["title"])
 
 
 def test_trial_expiry_blocks_ingest_and_enrollment(db):
