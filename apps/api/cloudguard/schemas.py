@@ -1,0 +1,221 @@
+import uuid
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+Role = Literal["owner", "admin", "operator", "viewer"]
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class RegisterIn(Strict):
+    email: EmailStr
+    password: str = Field(min_length=10, max_length=256)
+    name: str = Field(default="", max_length=120)
+    organization_name: str | None = Field(default=None, min_length=2, max_length=120)
+    invitation_token: str | None = Field(default=None, max_length=200)
+
+
+class LoginIn(Strict):
+    email: EmailStr
+    password: str = Field(max_length=256)
+
+
+class EmailIn(Strict):
+    email: EmailStr
+
+
+class TokenIn(Strict):
+    token: str = Field(min_length=10, max_length=200)
+
+
+class ResetIn(Strict):
+    token: str = Field(min_length=10, max_length=200)
+    password: str = Field(min_length=10, max_length=256)
+
+
+class ProfileIn(Strict):
+    name: str | None = Field(default=None, max_length=120)
+    timezone: str | None = Field(default=None, max_length=64)
+
+
+class PasswordChangeIn(Strict):
+    current_password: str = Field(max_length=256)
+    new_password: str = Field(min_length=10, max_length=256)
+
+
+class OrgCreateIn(Strict):
+    name: str = Field(min_length=2, max_length=120)
+
+
+class OrgPatchIn(Strict):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    log_collection_enabled: bool | None = None
+
+
+class InviteIn(Strict):
+    email: EmailStr
+    role: Literal["admin", "operator", "viewer"]
+
+
+class MemberPatchIn(Strict):
+    role: Role
+
+
+class EnrollTokenIn(Strict):
+    server_name: str | None = Field(default=None, max_length=120)
+
+
+class ServerPatchIn(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    status: Literal["active", "disabled"] | None = None
+    collect_interval: int | None = Field(default=None, ge=10, le=300)
+
+
+class LogCollectionIn(Strict):
+    enabled: bool
+
+
+# ---------- agent ----------
+class AgentHost(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    hostname: str = Field(max_length=255)
+    os_name: str | None = Field(default=None, max_length=120)
+    os_version: str | None = Field(default=None, max_length=120)
+    kernel: str | None = Field(default=None, max_length=120)
+    arch: str | None = Field(default=None, max_length=32)
+    agent_version: str = Field(max_length=32)
+    ip_addresses: list[str] = Field(default_factory=list, max_length=32)
+
+    @field_validator("ip_addresses")
+    @classmethod
+    def _ips(cls, v):
+        return [x[:64] for x in v]
+
+
+class EnrollIn(AgentHost):
+    token: str = Field(min_length=10, max_length=200)
+
+
+class HeartbeatIn(AgentHost):
+    queue_size: int = Field(default=0, ge=0, le=10**6)
+    docker_available: bool | None = None
+    docker_version: str | None = Field(default=None, max_length=64)
+    docker_error: str | None = Field(default=None, max_length=500)
+
+
+class DiskIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    mount: str = Field(max_length=255)
+    fstype: str | None = Field(default=None, max_length=32)
+    total: int = Field(ge=0)
+    used: int = Field(ge=0)
+    percent: float = Field(ge=0, le=100)
+
+
+class IfaceIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str = Field(max_length=64)
+    up: bool
+    rx_bytes: int = Field(ge=0)
+    tx_bytes: int = Field(ge=0)
+
+
+class MetricIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    ts: datetime
+    cpu_percent: float | None = Field(default=None, ge=0, le=100)
+    mem_total: int | None = Field(default=None, ge=0)
+    mem_used: int | None = Field(default=None, ge=0)
+    mem_available: int | None = Field(default=None, ge=0)
+    mem_percent: float | None = Field(default=None, ge=0, le=100)
+    swap_percent: float | None = Field(default=None, ge=0, le=100)
+    load1: float | None = Field(default=None, ge=0)
+    load5: float | None = Field(default=None, ge=0)
+    load15: float | None = Field(default=None, ge=0)
+    uptime_seconds: int | None = Field(default=None, ge=0)
+    disks: list[DiskIn] = Field(default_factory=list, max_length=64)
+    interfaces: list[IfaceIn] = Field(default_factory=list, max_length=64)
+    net_rx_rate: float | None = Field(default=None, ge=0)
+    net_tx_rate: float | None = Field(default=None, ge=0)
+
+
+class MetricsBatchIn(Strict):
+    samples: list[MetricIn] = Field(min_length=1, max_length=500)
+
+
+class ContainerIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    docker_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
+    name: str = Field(max_length=255)
+    image: str | None = Field(default=None, max_length=500)
+    state: str = Field(max_length=32)
+    status: str | None = Field(default=None, max_length=255)
+    created_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    restart_count: int | None = Field(default=None, ge=0)
+    exit_code: int | None = None
+    log_driver: str | None = Field(default=None, max_length=64)
+    labels: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("labels")
+    @classmethod
+    def _labels(cls, v):
+        # safe limits: at most 50 labels, truncated keys/values
+        return {str(k)[:128]: str(val)[:256] for k, val in list(v.items())[:50]}
+
+
+class ContainerSnapshotIn(Strict):
+    docker_available: bool
+    docker_version: str | None = Field(default=None, max_length=64)
+    docker_error: str | None = Field(default=None, max_length=500)
+    containers: list[ContainerIn] = Field(default_factory=list, max_length=1000)
+
+
+class UploadSessionIn(Strict):
+    docker_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
+    date: date
+    chunk_id: str = Field(pattern=r"^[A-Za-z0-9\-]{8,64}$")
+    compressed_size: int = Field(gt=0)
+    uncompressed_size: int = Field(ge=0)
+    line_count: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    first_ts: datetime | None = None
+    last_ts: datetime | None = None
+    truncated: bool = False
+
+
+class CompleteUploadIn(Strict):
+    upload_id: uuid.UUID
+
+
+# ---------- alerts ----------
+AlertMetric = Literal["server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy"]
+
+
+class AlertRuleIn(Strict):
+    name: str = Field(min_length=1, max_length=120)
+    metric: AlertMetric
+    threshold: float | None = Field(default=None, ge=0, le=100)
+    duration_seconds: int = Field(default=300, ge=0, le=86400)
+    severity: Literal["info", "warning", "critical"] = "warning"
+    server_id: uuid.UUID | None = None
+    enabled: bool = True
+    notify_email: bool = True
+
+
+class AlertRulePatch(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    threshold: float | None = Field(default=None, ge=0, le=100)
+    duration_seconds: int | None = Field(default=None, ge=0, le=86400)
+    severity: Literal["info", "warning", "critical"] | None = None
+    enabled: bool | None = None
+    notify_email: bool | None = None
+
+
+class CheckoutIn(Strict):
+    plan_code: str = Field(max_length=32)

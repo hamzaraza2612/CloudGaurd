@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+node_modules/
+.next/
+out/
+.env
+*.log
+/data/
+infra/nginx/certs/*
+!infra/nginx/certs/.gitkeep

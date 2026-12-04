@@ -1,0 +1,163 @@
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
+from .. import audit
+from ..db import get_db, utcnow
+from ..deps import OrgCtx, get_server, not_found, org_ctx, require
+from ..models import Alert, AlertEvent, AlertRule, Notification, Server, User
+from ..schemas import AlertRuleIn, AlertRulePatch
+
+router = APIRouter(prefix="/api/v1", tags=["alerts"])
+
+
+def alert_out(a: Alert, server_name: str | None = None, users: dict | None = None) -> dict:
+    users = users or {}
+    return {
+        "id": str(a.id), "rule_id": str(a.rule_id) if a.rule_id else None, "server_id": str(a.server_id) if a.server_id else None,
+        "server_name": server_name, "container_id": str(a.container_id) if a.container_id else None, "metric": a.metric, "severity": a.severity,
+        "state": a.state, "title": a.title, "value": a.value, "threshold": a.threshold, "triggered_at": a.triggered_at,
+        "acknowledged_at": a.acknowledged_at, "acknowledged_by": users.get(a.acknowledged_by), "resolved_at": a.resolved_at,
+        "resolved_by": users.get(a.resolved_by), "resolve_reason": a.resolve_reason,
+    }
+
+
+def _users(db: Session, ids) -> dict:
+    ids = {i for i in ids if i}
+    return {u.id: (u.name or u.email) for u in db.scalars(select(User).where(User.id.in_(ids)))} if ids else {}
+
+
+@router.get("/alerts")
+def list_alerts(
+    state: Literal["open", "triggered", "acknowledged", "resolved", "all"] = "open",
+    server_id: uuid.UUID | None = None,
+    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0, le=100000),
+    ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db),
+):
+    q = select(Alert, Server.name).outerjoin(Server, Server.id == Alert.server_id).where(Alert.organization_id == ctx.org_id)
+    if state == "open":
+        q = q.where(Alert.state != "resolved")
+    elif state != "all":
+        q = q.where(Alert.state == state)
+    if server_id:
+        q = q.where(Alert.server_id == server_id)
+    rows = db.execute(q.order_by(Alert.triggered_at.desc()).limit(limit).offset(offset)).all()
+    users = _users(db, [a.acknowledged_by for a, _ in rows] + [a.resolved_by for a, _ in rows])
+    open_count = db.scalar(select(func.count()).select_from(Alert).where(Alert.organization_id == ctx.org_id, Alert.state != "resolved"))
+    return {"items": [alert_out(a, n, users) for a, n in rows], "open_count": open_count}
+
+
+def _get_alert(db: Session, ctx: OrgCtx, alert_id: uuid.UUID, lock: bool = False) -> Alert:
+    q = select(Alert).where(Alert.id == alert_id, Alert.organization_id == ctx.org_id)
+    a = db.scalar(q.with_for_update() if lock else q)
+    if a is None:
+        raise not_found("Alert")
+    return a
+
+
+@router.get("/alerts/{alert_id}")
+def get_alert(alert_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    a = _get_alert(db, ctx, alert_id)
+    events = db.scalars(select(AlertEvent).where(AlertEvent.alert_id == a.id).order_by(AlertEvent.id)).all()
+    users = _users(db, [a.acknowledged_by, a.resolved_by] + [e.actor_user_id for e in events])
+    srv = db.get(Server, a.server_id) if a.server_id else None
+    return {**alert_out(a, srv.name if srv else None, users),
+            "events": [{"event": e.event, "actor": users.get(e.actor_user_id), "data": e.data, "created_at": e.created_at} for e in events]}
+
+
+@router.post("/alerts/{alert_id}/acknowledge")
+def acknowledge(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require("operator")), db: Session = Depends(get_db)):
+    a = _get_alert(db, ctx, alert_id, lock=True)
+    if a.state != "triggered":
+        raise HTTPException(status_code=409, detail=f"Alert is already {a.state}")
+    a.state, a.acknowledged_at, a.acknowledged_by = "acknowledged", utcnow(), ctx.user.id
+    db.add(AlertEvent(organization_id=ctx.org_id, alert_id=a.id, event="acknowledged", actor_user_id=ctx.user.id))
+    audit.record(db, "alert.acknowledged", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert", resource_id=a.id)
+    db.commit()
+    return alert_out(a, users=_users(db, [a.acknowledged_by]))
+
+
+@router.post("/alerts/{alert_id}/resolve")
+def resolve(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require("operator")), db: Session = Depends(get_db)):
+    a = _get_alert(db, ctx, alert_id, lock=True)
+    if a.state == "resolved":
+        raise HTTPException(status_code=409, detail="Alert is already resolved")
+    a.state, a.resolved_at, a.resolved_by, a.resolve_reason = "resolved", utcnow(), ctx.user.id, "manual"
+    db.add(AlertEvent(organization_id=ctx.org_id, alert_id=a.id, event="resolved", actor_user_id=ctx.user.id))
+    audit.record(db, "alert.resolved", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert", resource_id=a.id)
+    db.commit()
+    return alert_out(a, users=_users(db, [a.acknowledged_by, a.resolved_by]))
+
+
+def rule_out(r: AlertRule) -> dict:
+    return {"id": str(r.id), "name": r.name, "metric": r.metric, "threshold": r.threshold, "duration_seconds": r.duration_seconds, "severity": r.severity,
+            "server_id": str(r.server_id) if r.server_id else None, "enabled": r.enabled, "notify_email": r.notify_email, "created_at": r.created_at}
+
+
+@router.get("/alert-rules")
+def list_rules(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    return {"items": [rule_out(r) for r in db.scalars(select(AlertRule).where(AlertRule.organization_id == ctx.org_id).order_by(AlertRule.created_at))]}
+
+
+@router.post("/alert-rules", status_code=201)
+def create_rule(body: AlertRuleIn, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
+    if body.metric in ("cpu_percent", "mem_percent", "disk_percent") and body.threshold is None:
+        raise HTTPException(status_code=422, detail="Threshold is required for this metric")
+    if body.server_id:
+        get_server(db, ctx, body.server_id)
+    count = db.scalar(select(func.count()).select_from(AlertRule).where(AlertRule.organization_id == ctx.org_id))
+    if count >= 200:
+        raise HTTPException(status_code=400, detail="Too many alert rules")
+    r = AlertRule(organization_id=ctx.org_id, created_by=ctx.user.id, **body.model_dump())
+    db.add(r)
+    db.flush()
+    audit.record(db, "alert_rule.created", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert_rule", resource_id=r.id, meta={"metric": r.metric})
+    db.commit()
+    return rule_out(r)
+
+
+def _get_rule(db: Session, ctx: OrgCtx, rule_id: uuid.UUID) -> AlertRule:
+    r = db.scalar(select(AlertRule).where(AlertRule.id == rule_id, AlertRule.organization_id == ctx.org_id))
+    if r is None:
+        raise not_found("Alert rule")
+    return r
+
+
+@router.patch("/alert-rules/{rule_id}")
+def patch_rule(rule_id: uuid.UUID, body: AlertRulePatch, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
+    r = _get_rule(db, ctx, rule_id)
+    changes = body.model_dump(exclude_unset=True)
+    if "threshold" in changes and changes["threshold"] is None and r.metric in ("cpu_percent", "mem_percent", "disk_percent"):
+        raise HTTPException(status_code=422, detail="Threshold is required for this metric")
+    for k, v in changes.items():
+        setattr(r, k, v)
+    audit.record(db, "alert_rule.updated", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert_rule", resource_id=r.id, meta=changes)
+    db.commit()
+    return rule_out(r)
+
+
+@router.delete("/alert-rules/{rule_id}")
+def delete_rule(rule_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
+    r = _get_rule(db, ctx, rule_id)
+    db.delete(r)
+    audit.record(db, "alert_rule.deleted", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert_rule", resource_id=r.id)
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/notifications")
+def notifications(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    base = select(Notification).where(Notification.organization_id == ctx.org_id, Notification.user_id == ctx.user.id)
+    rows = db.scalars(base.order_by(Notification.created_at.desc()).limit(30)).all()
+    unread = db.scalar(select(func.count()).select_from(Notification).where(Notification.organization_id == ctx.org_id, Notification.user_id == ctx.user.id, Notification.read_at.is_(None)))
+    return {"unread": unread, "items": [{"id": str(n.id), "title": n.title, "alert_id": str(n.alert_id) if n.alert_id else None, "created_at": n.created_at, "read": n.read_at is not None} for n in rows]}
+
+
+@router.post("/notifications/read-all")
+def read_all(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    db.execute(update(Notification).where(Notification.organization_id == ctx.org_id, Notification.user_id == ctx.user.id, Notification.read_at.is_(None)).values(read_at=utcnow()))
+    db.commit()
+    return {"ok": True}
