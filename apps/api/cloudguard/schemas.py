@@ -147,6 +147,20 @@ class MetricsBatchIn(Strict):
     samples: list[MetricIn] = Field(min_length=1, max_length=500)
 
 
+class ServiceSampleIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    kind: Literal["mysql", "postgres", "redis", "nginx"]
+    name: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.:@/ -]+$")
+    ts: datetime | None = None
+    ok: bool
+    error: str | None = Field(default=None, max_length=500)
+    data: dict[str, float | int | str | bool | None] | None = Field(default=None, max_length=60)
+
+
+class ServicesIn(Strict):
+    services: list[ServiceSampleIn] = Field(min_length=1, max_length=50)
+
+
 class ContainerIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
     docker_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
@@ -194,23 +208,26 @@ class CompleteUploadIn(Strict):
 
 
 # ---------- alerts ----------
-AlertMetric = Literal["server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy"]
+AlertMetric = Literal["server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy", "monitor_down", "ssl_expiry", "service_down", "apm_error_rate", "apm_p95_ms"]
+THRESHOLD_METRICS = ("cpu_percent", "mem_percent", "disk_percent", "apm_error_rate", "apm_p95_ms")
+PERCENT_METRICS = ("cpu_percent", "mem_percent", "disk_percent", "apm_error_rate")
 
 
 class AlertRuleIn(Strict):
     name: str = Field(min_length=1, max_length=120)
     metric: AlertMetric
-    threshold: float | None = Field(default=None, ge=0, le=100)
+    threshold: float | None = Field(default=None, ge=0, le=10_000_000)
     duration_seconds: int = Field(default=300, ge=0, le=86400)
     severity: Literal["info", "warning", "critical"] = "warning"
     server_id: uuid.UUID | None = None
+    service: str | None = Field(default=None, max_length=120)
     enabled: bool = True
     notify_email: bool = True
 
 
 class AlertRulePatch(Strict):
     name: str | None = Field(default=None, min_length=1, max_length=120)
-    threshold: float | None = Field(default=None, ge=0, le=100)
+    threshold: float | None = Field(default=None, ge=0, le=10_000_000)
     duration_seconds: int | None = Field(default=None, ge=0, le=86400)
     severity: Literal["info", "warning", "critical"] | None = None
     enabled: bool | None = None

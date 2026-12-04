@@ -7,10 +7,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import emailer
+from . import channels, emailer
 from .config import get_settings
 from .db import utcnow
-from .models import Alert, AlertEvent, AlertRule, Container, OrganizationMember, Server, ServerMetric, User
+from .models import Alert, AlertEvent, AlertRule, Container, Monitor, OrganizationMember, Server, ServerMetric, ServiceInstance, ServiceSample, Span, User
 
 log = logging.getLogger("cloudguard.alerts")
 METRIC_COL = {"cpu_percent": ServerMetric.cpu_percent, "mem_percent": ServerMetric.mem_percent, "disk_percent": ServerMetric.disk_percent_max}
@@ -44,11 +44,12 @@ def _notify(db: Session, alert: Alert, rule: AlertRule) -> None:
                     emailer.send(u.email, f"[CloudGuard {alert.severity}] {alert.title}", f"{alert.title}\n\nTriggered at {alert.triggered_at:%Y-%m-%d %H:%M UTC}.\n\n{link}")
 
 
-def _trigger(db: Session, rule: AlertRule, key: str, title: str, server_id, value, container_id=None) -> Alert | None:
+def _trigger(db: Session, rule: AlertRule, key: str, title: str, server_id, value, container_id=None, monitor_id=None, service=None) -> Alert | None:
     if _open(db, key):
         return None
     a = Alert(
-        organization_id=rule.organization_id, rule_id=rule.id, server_id=server_id, container_id=container_id, dedupe_key=key, metric=rule.metric,
+        organization_id=rule.organization_id, rule_id=rule.id, server_id=server_id, container_id=container_id, monitor_id=monitor_id, service=service,
+        dedupe_key=key, metric=rule.metric,
         severity=rule.severity, title=title, value=value, threshold=rule.threshold, last_value_at=utcnow(),
     )
     try:
@@ -59,6 +60,7 @@ def _trigger(db: Session, rule: AlertRule, key: str, title: str, server_id, valu
         return None
     db.add(AlertEvent(organization_id=a.organization_id, alert_id=a.id, event="triggered", data={"value": value}))
     _notify(db, a, rule)
+    channels.queue(db, a, "triggered")
     return a
 
 
@@ -67,55 +69,130 @@ def _auto_resolve(db: Session, key: str, value=None) -> None:
     if a:
         a.state, a.resolved_at, a.resolve_reason = "resolved", utcnow(), "auto"
         db.add(AlertEvent(organization_id=a.organization_id, alert_id=a.id, event="resolved", data={"reason": "condition cleared", "value": value}))
+        channels.queue(db, a, "resolved")
+
+
+SERVER_METRICS = {"server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy", "service_down"}
+APM_MIN_REQUESTS = 20
 
 
 def evaluate(db: Session) -> dict:
     now = utcnow()
-    s = get_settings()
     counts = {"triggered": 0, "resolved_checks": 0}
     rules = db.scalars(select(AlertRule).where(AlertRule.enabled.is_(True))).all()
     for rule in rules:
-        q = select(Server).where(Server.organization_id == rule.organization_id, Server.status == "active", Server.last_seen_at.is_not(None))
-        if rule.server_id:
-            q = q.where(Server.id == rule.server_id)
-        for srv in db.scalars(q):
-            key = f"{rule.id}:{srv.id}"
-            if rule.metric == "server_offline":
-                silent = (now - srv.last_seen_at).total_seconds()
-                limit = s.offline_after_seconds + rule.duration_seconds
-                if silent > limit:
-                    counts["triggered"] += bool(_trigger(db, rule, key, f"{srv.name} is offline", srv.id, round(silent)))
-                elif silent <= s.offline_after_seconds:
-                    _auto_resolve(db, key)
-            elif rule.metric in METRIC_COL:
-                col = METRIC_COL[rule.metric]
-                window = max(rule.duration_seconds, srv.collect_interval * 2)
-                rows = db.execute(
-                    select(func.min(col), func.max(col), func.count(col)).where(ServerMetric.server_id == srv.id, ServerMetric.ts >= now - timedelta(seconds=window))
-                ).one()
-                mn, mx, n = rows
-                # need enough samples to cover the duration (allow one missed sample)
-                needed = max(1, window // max(srv.collect_interval, 1) - 1)
-                if n and n >= needed and mn is not None and mn > rule.threshold:
-                    title = f"{LABEL[rule.metric]} above {rule.threshold:g}% on {srv.name}"
-                    counts["triggered"] += bool(_trigger(db, rule, key, title, srv.id, round(mn, 1)))
-                elif n and mx is not None and mx <= rule.threshold:
-                    _auto_resolve(db, key, round(mx, 1))
-            elif rule.metric == "container_unhealthy":
-                for c in db.scalars(select(Container).where(Container.server_id == srv.id, Container.removed_at.is_(None))):
-                    ckey = f"{rule.id}:{srv.id}:{c.docker_id[:24]}"
-                    bad = c.state in ("restarting", "dead") or (c.state == "exited" and (c.exit_code or 0) != 0)
-                    if bad and c.last_seen_at and (now - c.last_seen_at).total_seconds() < 600:
-                        counts["triggered"] += bool(_trigger(db, rule, ckey, f"Container {c.name} is {c.state} on {srv.name}", srv.id, None, c.id))
-                    elif not bad:
-                        _auto_resolve(db, ckey)
-                # Containers that were removed can no longer recover: close their open alerts.
-                gone = select(Container).where(Container.server_id == srv.id, Container.removed_at.is_not(None), Container.removed_at >= now - timedelta(days=1))
-                for c in db.scalars(gone):
-                    _auto_resolve(db, f"{rule.id}:{srv.id}:{c.docker_id[:24]}")
+        if rule.metric in SERVER_METRICS:
+            counts["triggered"] += _eval_servers(db, rule, now)
+        elif rule.metric in ("monitor_down", "ssl_expiry"):
+            counts["triggered"] += _eval_monitors(db, rule, now)
+        elif rule.metric in ("apm_error_rate", "apm_p95_ms"):
+            counts["triggered"] += _eval_apm(db, rule, now)
         counts["resolved_checks"] += 1
     db.commit()
+    channels.flush(db)
     return counts
+
+
+def _eval_servers(db: Session, rule: AlertRule, now) -> int:
+    s = get_settings()
+    n = 0
+    q = select(Server).where(Server.organization_id == rule.organization_id, Server.status == "active", Server.last_seen_at.is_not(None))
+    if rule.server_id:
+        q = q.where(Server.id == rule.server_id)
+    for srv in db.scalars(q):
+        key = f"{rule.id}:{srv.id}"
+        if rule.metric == "server_offline":
+            silent = (now - srv.last_seen_at).total_seconds()
+            if silent > s.offline_after_seconds + rule.duration_seconds:
+                n += bool(_trigger(db, rule, key, f"{srv.name} is offline", srv.id, round(silent)))
+            elif silent <= s.offline_after_seconds:
+                _auto_resolve(db, key)
+        elif rule.metric in METRIC_COL:
+            col = METRIC_COL[rule.metric]
+            window = max(rule.duration_seconds, srv.collect_interval * 2)
+            mn, mx, cnt = db.execute(
+                select(func.min(col), func.max(col), func.count(col)).where(ServerMetric.server_id == srv.id, ServerMetric.ts >= now - timedelta(seconds=window))
+            ).one()
+            # need enough samples to cover the duration (allow one missed sample)
+            needed = max(1, window // max(srv.collect_interval, 1) - 1)
+            if cnt and cnt >= needed and mn is not None and mn > rule.threshold:
+                n += bool(_trigger(db, rule, key, f"{LABEL[rule.metric]} above {rule.threshold:g}% on {srv.name}", srv.id, round(mn, 1)))
+            elif cnt and mx is not None and mx <= rule.threshold:
+                _auto_resolve(db, key, round(mx, 1))
+        elif rule.metric == "container_unhealthy":
+            for c in db.scalars(select(Container).where(Container.server_id == srv.id, Container.removed_at.is_(None))):
+                ckey = f"{rule.id}:{srv.id}:{c.docker_id[:24]}"
+                bad = c.state in ("restarting", "dead") or (c.state == "exited" and (c.exit_code or 0) != 0)
+                if bad and c.last_seen_at and (now - c.last_seen_at).total_seconds() < 600:
+                    n += bool(_trigger(db, rule, ckey, f"Container {c.name} is {c.state} on {srv.name}", srv.id, None, c.id))
+                elif not bad:
+                    _auto_resolve(db, ckey)
+            # Containers that were removed can no longer recover: close their open alerts.
+            gone = select(Container).where(Container.server_id == srv.id, Container.removed_at.is_not(None), Container.removed_at >= now - timedelta(days=1))
+            for c in db.scalars(gone):
+                _auto_resolve(db, f"{rule.id}:{srv.id}:{c.docker_id[:24]}")
+        elif rule.metric == "service_down":
+            window = max(rule.duration_seconds, srv.collect_interval * 2)
+            for inst in db.scalars(select(ServiceInstance).where(ServiceInstance.server_id == srv.id)):
+                ikey = f"{rule.id}:{inst.id}"
+                oks = db.execute(
+                    select(func.count(), func.count().filter(ServiceSample.ok.is_(True))).where(ServiceSample.instance_id == inst.id, ServiceSample.ts >= now - timedelta(seconds=window))
+                ).one()
+                total, good = oks
+                if total and good == 0 and not inst.ok:
+                    n += bool(_trigger(db, rule, ikey, f"{inst.kind} '{inst.name}' is down on {srv.name}", srv.id, None))
+                elif inst.ok:
+                    _auto_resolve(db, ikey)
+    return n
+
+
+def _eval_monitors(db: Session, rule: AlertRule, now) -> int:
+    n = 0
+    for m in db.scalars(select(Monitor).where(Monitor.organization_id == rule.organization_id)):
+        key = f"{rule.id}:{m.id}"
+        if not m.enabled:
+            _auto_resolve(db, key)
+            continue
+        if rule.metric == "monitor_down":
+            if m.state == "down":
+                n += bool(_trigger(db, rule, key, f"{m.name} is down" + (f" ({m.last_error})" if m.last_error else ""), None, m.last_status_code, monitor_id=m.id))
+            elif m.state == "up":
+                _auto_resolve(db, key)
+        else:
+            days_left = (m.ssl_expires_at - now).total_seconds() / 86400 if m.ssl_expires_at else None
+            limit = rule.threshold if rule.threshold is not None else m.ssl_expiry_days
+            if days_left is not None and days_left < limit:
+                what = "has expired" if days_left <= 0 else f"expires in {max(1, round(days_left))} days"
+                n += bool(_trigger(db, rule, key, f"TLS certificate for {m.name} {what}", None, round(days_left, 1), monitor_id=m.id))
+            elif days_left is not None:
+                _auto_resolve(db, key, round(days_left, 1))
+    return n
+
+
+def _eval_apm(db: Session, rule: AlertRule, now) -> int:
+    n = 0
+    window = max(rule.duration_seconds, 300)
+    since = now - timedelta(seconds=window)
+    base = (Span.organization_id == rule.organization_id, Span.is_root.is_(True), Span.start_ts >= since)
+    services = [rule.service] if rule.service else db.scalars(select(Span.service).where(*base).distinct()).all()
+    for svc in services:
+        key = f"{rule.id}:{svc}"
+        if rule.metric == "apm_error_rate":
+            total, errs = db.execute(select(func.count(), func.count().filter(Span.error.is_(True))).where(*base, Span.service == svc)).one()
+            if total < APM_MIN_REQUESTS:
+                continue
+            val = 100.0 * errs / total
+            label = f"Error rate {val:.1f}% on {svc} (threshold {rule.threshold:g}%)"
+        else:
+            total, val = db.execute(select(func.count(), func.percentile_cont(0.95).within_group(Span.duration_ms)).where(*base, Span.service == svc)).one()
+            if total < APM_MIN_REQUESTS or val is None:
+                continue
+            label = f"p95 latency {val:.0f} ms on {svc} (threshold {rule.threshold:g} ms)"
+        if val > (rule.threshold or 0):
+            n += bool(_trigger(db, rule, key, label, None, round(val, 1), service=svc))
+        else:
+            _auto_resolve(db, key, round(val, 1))
+    return n
 
 
 DEFAULT_RULES = [
@@ -124,6 +201,9 @@ DEFAULT_RULES = [
     ("High memory", "mem_percent", 90.0, 300, "warning"),
     ("Disk almost full", "disk_percent", 90.0, 300, "critical"),
     ("Container crashing", "container_unhealthy", None, 0, "warning"),
+    ("Website or endpoint down", "monitor_down", None, 0, "critical"),
+    ("TLS certificate expiring", "ssl_expiry", 14.0, 0, "warning"),
+    ("Database or service down", "service_down", None, 60, "critical"),
 ]
 
 

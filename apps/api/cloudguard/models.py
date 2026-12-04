@@ -301,7 +301,9 @@ class AlertRule(Base):
     id: Mapped[uuid.UUID] = uid()
     organization_id: Mapped[uuid.UUID] = org_fk()
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    metric: Mapped[str] = mapped_column(String(32), nullable=False)  # server_offline|cpu_percent|mem_percent|disk_percent|container_unhealthy
+    # server_offline|cpu_percent|mem_percent|disk_percent|container_unhealthy|monitor_down|ssl_expiry|service_down|apm_error_rate|apm_p95_ms
+    metric: Mapped[str] = mapped_column(String(32), nullable=False)
+    service: Mapped[str | None] = mapped_column(String(120))  # APM rules: limit to one service
     threshold: Mapped[float | None] = mapped_column(Float)
     duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
     severity: Mapped[str] = mapped_column(String(16), nullable=False, default="warning")  # info|warning|critical
@@ -323,6 +325,8 @@ class Alert(Base):
     rule_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("alert_rules.id", ondelete="SET NULL"))
     server_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"))
     container_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("containers.id", ondelete="CASCADE"))
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("monitors.id", ondelete="CASCADE"))
+    service: Mapped[str | None] = mapped_column(String(120))
     dedupe_key: Mapped[str] = mapped_column(String(200), nullable=False)
     metric: Mapped[str] = mapped_column(String(32), nullable=False)
     severity: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -451,3 +455,212 @@ class JobRecord(Base):
     finished_at: Mapped[datetime | None] = ts()
     details: Mapped[dict | None] = mapped_column(JSONB)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+# ---------------------------------------------------------------- Phase 1: uptime, channels, status page, services
+
+
+class Monitor(Base):
+    """External check run by the platform: HTTP(S) (with TLS expiry) or TCP."""
+
+    __tablename__ = "monitors"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False, default="http")  # http|tcp
+    target: Mapped[str] = mapped_column(String(2000), nullable=False)  # URL, or host:port for tcp
+    method: Mapped[str] = mapped_column(String(8), nullable=False, default="GET")
+    expected_status: Mapped[str] = mapped_column(String(32), nullable=False, default="200-399")
+    keyword: Mapped[str | None] = mapped_column(String(200))
+    interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    failure_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    ssl_expiry_days: Mapped[int] = mapped_column(Integer, nullable=False, default=14)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    public: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)  # shown on status page
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")  # pending|up|down|paused
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_checked_at: Mapped[datetime | None] = ts()
+    next_check_at: Mapped[datetime | None] = ts(index=True)
+    state_changed_at: Mapped[datetime | None] = ts()
+    last_response_ms: Mapped[float | None] = mapped_column(Float)
+    last_status_code: Mapped[int | None] = mapped_column(Integer)
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    ssl_expires_at: Mapped[datetime | None] = ts()
+    ssl_issuer: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = created()
+
+
+class MonitorCheck(Base):
+    __tablename__ = "monitor_checks"
+    __table_args__ = (Index("ix_monitor_checks_monitor_ts", "monitor_id", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    monitor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("monitors.id", ondelete="CASCADE"), nullable=False)
+    ts: Mapped[datetime] = ts(False, default=utcnow)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    status_code: Mapped[int | None] = mapped_column(Integer)
+    response_ms: Mapped[float | None] = mapped_column(Float)
+    error: Mapped[str | None] = mapped_column(String(500))
+
+
+class NotificationChannel(Base):
+    __tablename__ = "notification_channels"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # slack|telegram|webhook|whatsapp
+    config_encrypted: Mapped[str] = mapped_column(Text, nullable=False)  # Fernet-encrypted JSON
+    min_severity: Mapped[str] = mapped_column(String(16), nullable=False, default="warning")
+    notify_resolved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_sent_at: Mapped[datetime | None] = ts()
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    last_error_at: Mapped[datetime | None] = ts()
+    created_at: Mapped[datetime] = created()
+
+
+class StatusPage(Base):
+    __tablename__ = "status_pages"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, unique=True)
+    slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(500))
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = created()
+
+
+class ServiceInstance(Base):
+    """A database / web server the agent checks locally (mysql|postgres|redis|nginx)."""
+
+    __tablename__ = "service_instances"
+    __table_args__ = (UniqueConstraint("server_id", "kind", "name"),)
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    last_data: Mapped[dict | None] = mapped_column(JSONB)
+    last_seen_at: Mapped[datetime] = ts(False, default=utcnow)
+    created_at: Mapped[datetime] = created()
+
+
+class ServiceSample(Base):
+    __tablename__ = "service_samples"
+    __table_args__ = (Index("ix_service_samples_inst_ts", "instance_id", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instance_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("service_instances.id", ondelete="CASCADE"), nullable=False)
+    ts: Mapped[datetime] = ts(False)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    data: Mapped[dict | None] = mapped_column(JSONB)
+
+
+# ---------------------------------------------------------------- Phase 2: container events, log index, incidents
+
+
+class ContainerEvent(Base):
+    __tablename__ = "container_events"
+    __table_args__ = (Index("ix_container_events_server_ts", "server_id", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False)
+    container_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("containers.id", ondelete="CASCADE"), nullable=False, index=True)
+    ts: Mapped[datetime] = ts(False, default=utcnow)
+    event: Mapped[str] = mapped_column(String(32), nullable=False)  # created|started|stopped|restarted|removed|state_changed
+    data: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class LogLine(Base):
+    """Searchable copy of collected log lines (same 7-day retention as the log files)."""
+
+    __tablename__ = "log_lines"
+    __table_args__ = (
+        Index("ix_log_lines_org_ts", "organization_id", "ts"),
+        Index("ix_log_lines_container_ts", "container_id", "ts"),
+        Index("ix_log_lines_message_trgm", "message", postgresql_using="gin", postgresql_ops={"message": "gin_trgm_ops"}),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False)
+    container_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("containers.id", ondelete="CASCADE"), nullable=False)
+    ts: Mapped[datetime] = ts(False)
+    stream: Mapped[str] = mapped_column(String(8), nullable=False)
+    level: Mapped[str | None] = mapped_column(String(8))  # error|warn|info|debug
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class IncidentAnalysis(Base):
+    __tablename__ = "incident_analyses"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    alert_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)  # ai
+    model: Mapped[str | None] = mapped_column(String(64))
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = created()
+
+
+# ---------------------------------------------------------------- Phase 3: APM (OpenTelemetry)
+
+
+class IngestKey(Base):
+    __tablename__ = "ingest_keys"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    last_used_at: Mapped[datetime | None] = ts()
+    revoked_at: Mapped[datetime | None] = ts()
+    created_at: Mapped[datetime] = created()
+
+
+class Span(Base):
+    __tablename__ = "spans"
+    __table_args__ = (
+        Index("ix_spans_org_service_start", "organization_id", "service", "start_ts"),
+        Index("ix_spans_org_trace", "organization_id", "trace_id"),
+        Index("ix_spans_org_start", "organization_id", "start_ts"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    span_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    parent_span_id: Mapped[str | None] = mapped_column(String(16))
+    service: Mapped[str] = mapped_column(String(120), nullable=False)
+    name: Mapped[str] = mapped_column(String(300), nullable=False)
+    kind: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # OTel SpanKind
+    is_root: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)  # entry span of its service (no local parent)
+    start_ts: Mapped[datetime] = ts(False)
+    duration_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    error: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status_message: Mapped[str | None] = mapped_column(String(500))
+    http_method: Mapped[str | None] = mapped_column(String(16))
+    http_route: Mapped[str | None] = mapped_column(String(300))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    db_system: Mapped[str | None] = mapped_column(String(32))
+    db_statement: Mapped[str | None] = mapped_column(String(2000))
+    attributes: Mapped[dict | None] = mapped_column(JSONB)
+    events: Mapped[list | None] = mapped_column(JSONB)
+
+
+class ErrorGroup(Base):
+    __tablename__ = "error_groups"
+    __table_args__ = (UniqueConstraint("organization_id", "fingerprint"), Index("ix_error_groups_org_last", "organization_id", "last_seen_at"))
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    service: Mapped[str] = mapped_column(String(120), nullable=False)
+    exc_type: Mapped[str] = mapped_column(String(255), nullable=False)
+    message: Mapped[str] = mapped_column(String(1000), nullable=False)
+    stacktrace: Mapped[str | None] = mapped_column(Text)
+    route: Mapped[str | None] = mapped_column(String(300))
+    count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    first_seen_at: Mapped[datetime] = ts(False)
+    last_seen_at: Mapped[datetime] = ts(False)
+    last_trace_id: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open")  # open|resolved|ignored
+    resolved_at: Mapped[datetime | None] = ts()

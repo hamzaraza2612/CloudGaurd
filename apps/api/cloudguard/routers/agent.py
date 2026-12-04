@@ -14,8 +14,8 @@ from .. import audit, billing, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import AgentCtx, agent_ctx
-from ..models import AgentCredential, Container, EnrollmentToken, Organization, Server, ServerHeartbeat, ServerMetric
-from ..schemas import AgentHost, ContainerSnapshotIn, EnrollIn, HeartbeatIn, MetricsBatchIn
+from ..models import AgentCredential, Container, ContainerEvent, EnrollmentToken, Organization, Server, ServerHeartbeat, ServerMetric, ServiceInstance, ServiceSample
+from ..schemas import AgentHost, ContainerSnapshotIn, EnrollIn, HeartbeatIn, MetricsBatchIn, ServicesIn
 from ..security import new_token, token_hash
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
@@ -125,13 +125,23 @@ def container_snapshot(body: ContainerSnapshotIn, request: Request, ctx: AgentCt
         db.commit()
         return {"ok": True, "containers": 0}
     existing = {c.docker_id: c for c in db.scalars(select(Container).where(Container.server_id == srv.id))}
+    first_sync = not existing
     seen = set()
+    events: list[tuple[Container, str, dict]] = []
     for ci in body.containers:
         seen.add(ci.docker_id)
         c = existing.get(ci.docker_id)
         if c is None:
             c = Container(organization_id=srv.organization_id, server_id=srv.id, docker_id=ci.docker_id, name=ci.name, state=ci.state)
             db.add(c)
+            if not first_sync:
+                events.append((c, "created", {"state": ci.state, "image": ci.image}))
+        else:
+            if c.state != ci.state:
+                ev = {"running": "started", "exited": "stopped", "dead": "died", "restarting": "restarting"}.get(ci.state, "state_changed")
+                events.append((c, ev, {"from": c.state, "to": ci.state, "exit_code": ci.exit_code}))
+            if (ci.restart_count or 0) > (c.restart_count or 0):
+                events.append((c, "restarted", {"restart_count": ci.restart_count, "exit_code": ci.exit_code}))
         c.name, c.image, c.state, c.status = ci.name.lstrip("/"), ci.image, ci.state, ci.status
         c.docker_created_at, c.started_at, c.finished_at = ci.created_at, ci.started_at, ci.finished_at
         c.restart_count, c.exit_code, c.log_driver, c.labels = ci.restart_count, ci.exit_code, ci.log_driver, ci.labels
@@ -140,8 +150,35 @@ def container_snapshot(body: ContainerSnapshotIn, request: Request, ctx: AgentCt
     for did, c in existing.items():
         if did not in seen and c.removed_at is None:
             c.removed_at, c.state = now, "removed"
+            events.append((c, "removed", {}))
+    db.flush()
+    for c, ev, data in events:
+        db.add(ContainerEvent(organization_id=srv.organization_id, server_id=srv.id, container_id=c.id, ts=now, event=ev, data=data))
     db.commit()
     return {"ok": True, "containers": len(seen)}
+
+
+@router.post("/services")
+def service_samples(body: ServicesIn, request: Request, ctx: AgentCtx = Depends(agent_ctx), db: Session = Depends(get_db)):
+    """Local service checks (mysql, postgres, redis, nginx) reported by the agent."""
+    _rl(request, ctx)
+    billing.require_usable(db, ctx.server.organization_id)
+    srv = ctx.server
+    now = utcnow()
+    srv.last_seen_at = now
+    for svc in body.services:
+        inst = db.scalar(select(ServiceInstance).where(ServiceInstance.server_id == srv.id, ServiceInstance.kind == svc.kind, ServiceInstance.name == svc.name))
+        if inst is None:
+            if db.query(ServiceInstance).filter(ServiceInstance.server_id == srv.id).count() >= 50:
+                continue
+            inst = ServiceInstance(organization_id=srv.organization_id, server_id=srv.id, kind=svc.kind, name=svc.name)
+            db.add(inst)
+            db.flush()
+        ts_ = min(svc.ts, now) if svc.ts else now
+        inst.ok, inst.last_error, inst.last_data, inst.last_seen_at = svc.ok, (svc.error or None), svc.data, now
+        db.add(ServiceSample(instance_id=inst.id, ts=ts_, ok=svc.ok, data=svc.data))
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/install.sh", response_class=PlainTextResponse)

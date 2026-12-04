@@ -22,10 +22,13 @@ import logging
 import os
 import platform
 import random
+import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -35,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
 STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
 DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
@@ -479,6 +482,170 @@ class LogCollector:
 
 
 # ---------------------------------------------------------------- main loop
+# ---------------------------------------------------------------- local services (mysql, postgres, redis, nginx)
+SERVICE_TIMEOUT = 8
+MYSQL_VARS = ("Threads_connected", "Threads_running", "Questions", "Slow_queries", "Aborted_connects", "Uptime", "Innodb_buffer_pool_reads",
+              "Innodb_buffer_pool_read_requests", "Max_used_connections", "Bytes_received", "Bytes_sent")
+PG_SQL = (
+    "select json_build_object("
+    "'connections', (select count(*) from pg_stat_activity),"
+    "'active', (select count(*) from pg_stat_activity where state = 'active'),"
+    "'max_connections', current_setting('max_connections')::int,"
+    "'xact_commit', (select sum(xact_commit) from pg_stat_database),"
+    "'xact_rollback', (select sum(xact_rollback) from pg_stat_database),"
+    "'blks_hit', (select sum(blks_hit) from pg_stat_database),"
+    "'blks_read', (select sum(blks_read) from pg_stat_database),"
+    "'deadlocks', (select sum(deadlocks) from pg_stat_database),"
+    "'db_size_bytes', (select sum(pg_database_size(datname)) from pg_database where datallowconn),"
+    "'longest_query_seconds', (select coalesce(max(extract(epoch from now() - query_start)), 0) from pg_stat_activity where state = 'active' and pid <> pg_backend_pid()),"
+    "'is_replica', pg_is_in_recovery(),"
+    "'version', current_setting('server_version'))"
+)
+
+
+def _secret(svc: dict) -> str | None:
+    if svc.get("password_file"):
+        with open(svc["password_file"]) as f:
+            return f.read().strip()
+    return svc.get("password")
+
+
+def _num(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return v
+
+
+def check_redis(svc: dict) -> dict:
+    host, port = svc.get("host", "127.0.0.1"), int(svc.get("port", 6379))
+    with socket.create_connection((host, port), timeout=SERVICE_TIMEOUT) as sk:
+        f = sk.makefile("rb")
+
+        def cmd(*args):
+            sk.sendall(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a.encode()), a.encode()) for a in args))
+            line = f.readline()
+            if line[:1] == b"-":
+                raise ValueError(line[1:].decode(errors="replace").strip())
+            if line[:1] == b"$":
+                n = int(line[1:])
+                return f.read(n + 2)[:-2].decode(errors="replace") if n >= 0 else ""
+            return line[1:].decode(errors="replace").strip()
+
+        pw = _secret(svc)
+        if pw:
+            cmd("AUTH", *( [svc["user"], pw] if svc.get("user") else [pw] ))
+        info = {}
+        for ln in cmd("INFO").splitlines():
+            if ":" in ln and not ln.startswith("#"):
+                k, v = ln.split(":", 1)
+                info[k] = v
+    hits, misses = int(info.get("keyspace_hits", 0)), int(info.get("keyspace_misses", 0))
+    keys = 0
+    for k, v in info.items():
+        if k.startswith("db") and "keys=" in v:
+            keys += int(v.split("keys=")[1].split(",")[0])
+    return {"connected_clients": _num(info.get("connected_clients")), "used_memory_bytes": _num(info.get("used_memory")),
+            "maxmemory_bytes": _num(info.get("maxmemory")), "mem_fragmentation_ratio": _num(info.get("mem_fragmentation_ratio")),
+            "ops_per_sec": _num(info.get("instantaneous_ops_per_sec")), "hit_rate_percent": round(100 * hits / (hits + misses), 2) if hits + misses else None,
+            "evicted_keys": _num(info.get("evicted_keys")), "rejected_connections": _num(info.get("rejected_connections")), "keys": keys,
+            "role": info.get("role"), "uptime_seconds": _num(info.get("uptime_in_seconds")), "version": info.get("redis_version")}
+
+
+def check_nginx(svc: dict) -> dict:
+    url = svc.get("url", "http://127.0.0.1/nginx_status")
+    with urllib.request.urlopen(url, timeout=SERVICE_TIMEOUT) as r:
+        text = r.read(65536).decode(errors="replace")
+    lines = text.split("\n")
+    active = int(lines[0].split(":")[1])
+    accepts, handled, requests = (int(x) for x in lines[2].split())
+    parts = lines[3].split()
+    return {"active_connections": active, "accepts": accepts, "handled": handled, "requests": requests,
+            "reading": int(parts[1]), "writing": int(parts[3]), "waiting": int(parts[5]), "dropped": accepts - handled}
+
+
+def check_mysql(svc: dict) -> dict:
+    exe = shutil.which("mysql") or shutil.which("mariadb")
+    if not exe:
+        raise ValueError("mysql client not installed (apt install default-mysql-client)")
+    with tempfile.NamedTemporaryFile("w", prefix="cg-my-", suffix=".cnf", delete=True) as cnf:
+        os.chmod(cnf.name, 0o600)
+        cnf.write("[client]\n")
+        cnf.write(f"user={svc.get('user', 'cloudguard')}\n")
+        pw = _secret(svc)
+        if pw:
+            cnf.write(f"password={pw}\n")
+        cnf.flush()
+        sql = ("SHOW GLOBAL STATUS WHERE Variable_name IN (%s); SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','version')"
+               % ",".join("'%s'" % v for v in MYSQL_VARS))
+        args = [exe, f"--defaults-extra-file={cnf.name}", "-h", svc.get("host", "127.0.0.1"), "-P", str(svc.get("port", 3306)), "-N", "-B", "-e", sql]
+        if svc.get("socket"):
+            args[3:7] = ["-S", svc["socket"]]
+        p = subprocess.run(args, capture_output=True, text=True, timeout=SERVICE_TIMEOUT)
+    if p.returncode != 0:
+        raise ValueError(p.stderr.strip().splitlines()[-1][:300] if p.stderr.strip() else f"mysql exited {p.returncode}")
+    v = dict(ln.split("\t", 1) for ln in p.stdout.splitlines() if "\t" in ln)
+    reads, req = int(v.get("Innodb_buffer_pool_reads", 0)), int(v.get("Innodb_buffer_pool_read_requests", 0))
+    return {"connections": _num(v.get("Threads_connected")), "running_threads": _num(v.get("Threads_running")), "max_connections": _num(v.get("max_connections")),
+            "questions": _num(v.get("Questions")), "slow_queries": _num(v.get("Slow_queries")), "aborted_connects": _num(v.get("Aborted_connects")),
+            "buffer_pool_hit_percent": round(100 * (1 - reads / req), 2) if req else None, "uptime_seconds": _num(v.get("Uptime")), "version": v.get("version")}
+
+
+def check_postgres(svc: dict) -> dict:
+    exe = shutil.which("psql")
+    if not exe:
+        raise ValueError("psql client not installed (apt install postgresql-client)")
+    env = {**os.environ, "PGCONNECT_TIMEOUT": str(SERVICE_TIMEOUT)}
+    pw = _secret(svc)
+    if pw:
+        env["PGPASSWORD"] = pw
+    dsn = svc.get("dsn") or f"host={svc.get('host', '127.0.0.1')} port={svc.get('port', 5432)} dbname={svc.get('dbname', 'postgres')} user={svc.get('user', 'cloudguard')}"
+    p = subprocess.run([exe, dsn, "-X", "-A", "-t", "-c", PG_SQL], capture_output=True, text=True, timeout=SERVICE_TIMEOUT + 2, env=env)
+    if p.returncode != 0:
+        raise ValueError(p.stderr.strip().splitlines()[-1][:300] if p.stderr.strip() else f"psql exited {p.returncode}")
+    d = json.loads(p.stdout.strip())
+    hit, read = float(d.get("blks_hit") or 0), float(d.get("blks_read") or 0)
+    d["cache_hit_percent"] = round(100 * hit / (hit + read), 2) if hit + read else None
+    return {k: (v if isinstance(v, bool) or k == "version" else _num(v)) for k, v in d.items()}
+
+
+CHECKS = {"redis": check_redis, "nginx": check_nginx, "mysql": check_mysql, "postgres": check_postgres}
+RATES = {"nginx": {"requests": "requests_per_sec"}, "mysql": {"questions": "queries_per_sec", "slow_queries": "slow_queries_per_min"},
+         "postgres": {"xact_commit": "commits_per_sec", "xact_rollback": "rollbacks_per_sec", "deadlocks": "deadlocks_per_min"}}
+
+
+class Services:
+    def __init__(self, configs: list[dict]):
+        self.configs = [c for c in configs if c.get("kind") in CHECKS]
+        self.prev: dict[tuple, tuple[float, dict]] = {}
+
+    def sample(self) -> list[dict]:
+        out = []
+        for svc in self.configs:
+            name = str(svc.get("name") or svc["kind"])[:120]
+            item = {"kind": svc["kind"], "name": name, "ts": utcnow().isoformat(), "ok": True, "error": None, "data": None}
+            try:
+                data = CHECKS[svc["kind"]](svc)
+                now = time.monotonic()
+                key = (svc["kind"], name)
+                prev = self.prev.get(key)
+                for counter, rate in RATES.get(svc["kind"], {}).items():
+                    if prev and isinstance(data.get(counter), (int, float)) and isinstance(prev[1].get(counter), (int, float)):
+                        dt = now - prev[0]
+                        delta = data[counter] - prev[1][counter]
+                        if dt > 0 and delta >= 0:
+                            data[rate] = round(delta / dt * (60 if rate.endswith("_per_min") else 1), 3)
+                self.prev[key] = (now, dict(data))
+                item["data"] = {k: v for k, v in data.items() if v is None or isinstance(v, (int, float, str, bool))}
+            except Exception as e:  # report every failure as "down" with the reason
+                item["ok"], item["error"] = False, f"{type(e).__name__}: {e}"[:500]
+            out.append(item)
+        return out
+
+
 class Agent:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -494,8 +661,9 @@ class Agent:
         self.collector = LogCollector(self.docker, cfg.get("state_dir", STATE_DIR)) if self.docker_enabled else None
         self.containers: list[dict] = []
         self.docker_state = (False, None, "Docker monitoring disabled")
-        self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs")}
-        self.due = {"sample": 0.0, "hb": 0.0, "snap": 0.0, "logs": 5.0}
+        self.services = Services(cfg.get("services", []))
+        self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs", "svc")}
+        self.due = {"sample": 0.0, "hb": 0.0, "snap": 0.0, "logs": 5.0, "svc": 3.0}
         self.last_ok: str | None = None
 
     def _apply_config(self, conf: dict) -> None:
@@ -540,6 +708,10 @@ class Agent:
                 "containers": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.containers]}
         self.api.call("POST", "/api/v1/agent/containers/snapshot", body)
 
+    def send_services(self) -> None:
+        if self.services.configs:
+            self.api.call("POST", "/api/v1/agent/services", {"services": self.services.sample()})
+
     def logs(self) -> None:
         if not (self.collector and self.logs_enabled and self.server_logs_enabled and self.docker_state[0]):
             return
@@ -564,6 +736,9 @@ class Agent:
             if now >= self.due["snap"]:
                 self._guard("snap", self.snapshot)
                 self.due["snap"] = now + max(30, self.interval)
+            if now >= self.due["svc"]:
+                self._guard("svc", self.send_services)
+                self.due["svc"] = now + max(30, self.interval)
             if now >= self.due["logs"]:
                 self._guard("logs", self.logs)
                 self.due["logs"] = now + 10
@@ -600,6 +775,34 @@ def cmd_status(_args) -> None:
                       "docker_error": err, "pending_log_chunks": pending}, indent=2))
 
 
+def cmd_service_add(args) -> None:
+    cfg = load_config()
+    svc = {"kind": args.kind, "name": args.name or args.kind}
+    for k in ("host", "port", "user", "password_file", "url", "dbname", "dsn", "socket"):
+        v = getattr(args, k, None)
+        if v:
+            svc[k] = int(v) if k == "port" else v
+    result = Services([svc]).sample()[0]
+    print(json.dumps(result, indent=2))
+    if not result["ok"] and not args.force:
+        sys.exit("check failed; fix the settings or pass --force to save anyway")
+    cfg["services"] = [x for x in cfg.get("services", []) if not (x.get("kind") == svc["kind"] and (x.get("name") or x["kind"]) == svc["name"])] + [svc]
+    atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2).encode())
+    print(f"saved {svc['kind']} '{svc['name']}'. Restart the agent: systemctl restart cloudguard-agent")
+
+
+def cmd_service_remove(args) -> None:
+    cfg = load_config()
+    before = len(cfg.get("services", []))
+    cfg["services"] = [x for x in cfg.get("services", []) if (x.get("name") or x.get("kind")) != args.name]
+    atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2).encode())
+    print(f"removed {before - len(cfg['services'])} service(s)")
+
+
+def cmd_service_test(_args) -> None:
+    print(json.dumps(Services(load_config().get("services", [])).sample(), indent=2))
+
+
 class JsonLog(logging.Formatter):
     def format(self, r):
         d = {"ts": utcnow().isoformat(), "level": r.levelname, "msg": r.getMessage()}
@@ -620,6 +823,15 @@ def main(argv=None) -> None:
     e.add_argument("--no-logs", action="store_true")
     sp.add_parser("run")
     sp.add_parser("status")
+    a = sp.add_parser("service-add", help="add a local mysql/postgres/redis/nginx check")
+    a.add_argument("kind", choices=sorted(CHECKS))
+    a.add_argument("--name")
+    for opt in ("--host", "--port", "--user", "--password-file", "--url", "--dbname", "--dsn", "--socket"):
+        a.add_argument(opt)
+    a.add_argument("--force", action="store_true")
+    r = sp.add_parser("service-remove")
+    r.add_argument("name")
+    sp.add_parser("service-test")
     sp.add_parser("version")
     args = ap.parse_args(argv)
     h = logging.StreamHandler(sys.stdout)
@@ -632,6 +844,12 @@ def main(argv=None) -> None:
         Agent(load_config()).run()
     elif args.cmd == "status":
         cmd_status(args)
+    elif args.cmd == "service-add":
+        cmd_service_add(args)
+    elif args.cmd == "service-remove":
+        cmd_service_remove(args)
+    elif args.cmd == "service-test":
+        cmd_service_test(args)
     else:
         print(VERSION)
 

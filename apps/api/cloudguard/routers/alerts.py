@@ -9,7 +9,7 @@ from .. import audit
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
 from ..models import Alert, AlertEvent, AlertRule, Notification, Server, User
-from ..schemas import AlertRuleIn, AlertRulePatch
+from ..schemas import PERCENT_METRICS, THRESHOLD_METRICS, AlertRuleIn, AlertRulePatch
 
 router = APIRouter(prefix="/api/v1", tags=["alerts"])
 
@@ -19,6 +19,7 @@ def alert_out(a: Alert, server_name: str | None = None, users: dict | None = Non
     return {
         "id": str(a.id), "rule_id": str(a.rule_id) if a.rule_id else None, "server_id": str(a.server_id) if a.server_id else None,
         "server_name": server_name, "container_id": str(a.container_id) if a.container_id else None, "metric": a.metric, "severity": a.severity,
+        "monitor_id": str(a.monitor_id) if a.monitor_id else None, "service": a.service,
         "state": a.state, "title": a.title, "value": a.value, "threshold": a.threshold, "triggered_at": a.triggered_at,
         "acknowledged_at": a.acknowledged_at, "acknowledged_by": users.get(a.acknowledged_by), "resolved_at": a.resolved_at,
         "resolved_by": users.get(a.resolved_by), "resolve_reason": a.resolve_reason,
@@ -94,7 +95,7 @@ def resolve(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require
 
 def rule_out(r: AlertRule) -> dict:
     return {"id": str(r.id), "name": r.name, "metric": r.metric, "threshold": r.threshold, "duration_seconds": r.duration_seconds, "severity": r.severity,
-            "server_id": str(r.server_id) if r.server_id else None, "enabled": r.enabled, "notify_email": r.notify_email, "created_at": r.created_at}
+            "server_id": str(r.server_id) if r.server_id else None, "service": r.service, "enabled": r.enabled, "notify_email": r.notify_email, "created_at": r.created_at}
 
 
 @router.get("/alert-rules")
@@ -104,8 +105,7 @@ def list_rules(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
 
 @router.post("/alert-rules", status_code=201)
 def create_rule(body: AlertRuleIn, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
-    if body.metric in ("cpu_percent", "mem_percent", "disk_percent") and body.threshold is None:
-        raise HTTPException(status_code=422, detail="Threshold is required for this metric")
+    _check_threshold(body.metric, body.threshold)
     if body.server_id:
         get_server(db, ctx, body.server_id)
     count = db.scalar(select(func.count()).select_from(AlertRule).where(AlertRule.organization_id == ctx.org_id))
@@ -119,6 +119,13 @@ def create_rule(body: AlertRuleIn, request: Request, ctx: OrgCtx = Depends(requi
     return rule_out(r)
 
 
+def _check_threshold(metric: str, threshold) -> None:
+    if metric in THRESHOLD_METRICS and threshold is None:
+        raise HTTPException(status_code=422, detail="Threshold is required for this metric")
+    if metric in PERCENT_METRICS and threshold is not None and threshold > 100:
+        raise HTTPException(status_code=422, detail="Threshold must be a percentage between 0 and 100")
+
+
 def _get_rule(db: Session, ctx: OrgCtx, rule_id: uuid.UUID) -> AlertRule:
     r = db.scalar(select(AlertRule).where(AlertRule.id == rule_id, AlertRule.organization_id == ctx.org_id))
     if r is None:
@@ -130,8 +137,8 @@ def _get_rule(db: Session, ctx: OrgCtx, rule_id: uuid.UUID) -> AlertRule:
 def patch_rule(rule_id: uuid.UUID, body: AlertRulePatch, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
     r = _get_rule(db, ctx, rule_id)
     changes = body.model_dump(exclude_unset=True)
-    if "threshold" in changes and changes["threshold"] is None and r.metric in ("cpu_percent", "mem_percent", "disk_percent"):
-        raise HTTPException(status_code=422, detail="Threshold is required for this metric")
+    if "threshold" in changes:
+        _check_threshold(r.metric, changes["threshold"])
     for k, v in changes.items():
         setattr(r, k, v)
     audit.record(db, "alert_rule.updated", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert_rule", resource_id=r.id, meta=changes)

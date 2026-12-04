@@ -10,7 +10,7 @@ from .. import audit, billing, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
-from ..models import AgentCredential, Container, ContainerDailyLogFile, EnrollmentToken, Organization, Server, ServerMetric
+from ..models import AgentCredential, Container, ContainerDailyLogFile, ContainerEvent, EnrollmentToken, Organization, Server, ServerMetric, ServiceInstance, ServiceSample
 from ..schemas import EnrollTokenIn, LogCollectionIn, ServerPatchIn
 from ..security import new_token, token_hash
 
@@ -220,3 +220,34 @@ def get_container(db: Session, ctx: OrgCtx, container_id: uuid.UUID) -> tuple[Co
 def get_container_detail(container_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     c, srv = get_container(db, ctx, container_id)
     return {**container_out(c), "server": server_out(srv, org=ctx.org)}
+
+
+@router.get("/servers/{server_id}/services")
+def server_services(server_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    srv = get_server(db, ctx, server_id)
+    rows = db.scalars(select(ServiceInstance).where(ServiceInstance.server_id == srv.id).order_by(ServiceInstance.kind, ServiceInstance.name)).all()
+    stale = timedelta(seconds=max(srv.collect_interval * 4, 120))
+    return {"items": [{"id": str(i.id), "kind": i.kind, "name": i.name, "ok": i.ok and utcnow() - i.last_seen_at <= stale, "stale": utcnow() - i.last_seen_at > stale,
+                       "last_error": i.last_error, "data": i.last_data or {}, "last_seen_at": i.last_seen_at} for i in rows]}
+
+
+@router.get("/services/{instance_id}/samples")
+def service_history(instance_id: uuid.UUID, hours: int = 6, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    inst = db.scalar(select(ServiceInstance).where(ServiceInstance.id == instance_id, ServiceInstance.organization_id == ctx.org_id))
+    if inst is None:
+        raise not_found("Service")
+    hours = max(1, min(hours, 24 * 14))
+    rows = db.scalars(select(ServiceSample).where(ServiceSample.instance_id == inst.id, ServiceSample.ts >= utcnow() - timedelta(hours=hours)).order_by(ServiceSample.ts)).all()
+    step = max(1, len(rows) // 500)  # thin to at most ~500 points
+    return {"kind": inst.kind, "name": inst.name, "points": [{"ts": r.ts, "ok": r.ok, **{k: v for k, v in (r.data or {}).items() if isinstance(v, (int, float))}} for r in rows[::step]]}
+
+
+@router.get("/servers/{server_id}/events")
+def server_events(server_id: uuid.UUID, hours: int = 24, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    srv = get_server(db, ctx, server_id)
+    hours = max(1, min(hours, 24 * 14))
+    rows = db.execute(
+        select(ContainerEvent, Container.name).join(Container, Container.id == ContainerEvent.container_id)
+        .where(ContainerEvent.server_id == srv.id, ContainerEvent.ts >= utcnow() - timedelta(hours=hours)).order_by(ContainerEvent.ts.desc()).limit(200)
+    ).all()
+    return {"items": [{"ts": e.ts, "event": e.event, "container_id": str(e.container_id), "container": name, "data": e.data} for e, name in rows]}

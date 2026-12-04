@@ -7,6 +7,7 @@ import uuid
 os.environ.setdefault("CG_ENV", "test")
 os.environ.setdefault("CG_DATABASE_URL", "postgresql+psycopg://postgres@localhost:5432/cloudguard_test")
 os.environ["CG_REDIS_URL"] = ""
+os.environ.setdefault("CG_ALLOW_PRIVATE_TARGETS", "true")  # tests run local HTTP servers
 os.environ["CG_STORAGE_LOCAL_DIR"] = tempfile.mkdtemp(prefix="cg-logs-")
 
 import pytest

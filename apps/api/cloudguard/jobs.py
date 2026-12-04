@@ -3,25 +3,30 @@
 import logging
 import traceback
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from . import alerting, billing, logstore
+from . import alerting, billing, logstore, uptime
 from .config import get_settings
 from .db import session_factory, utcnow
 from .models import (
     BillingEvent,
+    ContainerEvent,
     ContainerDailyLogFile,
     EmailVerificationToken,
     EnrollmentToken,
     Invitation,
     JobRecord,
+    LogLine,
     LogUploadSession,
+    MonitorCheck,
     PasswordResetToken,
     ServerHeartbeat,
     ServerMetric,
+    ServiceSample,
+    Span,
     Subscription,
     UserSession,
 )
@@ -63,8 +68,18 @@ def log_retention(db: Session, dry_run: bool = False) -> dict:
     ).all()
     storage = get_storage()
     deleted = failed = 0
+    cutoff = datetime.combine(oldest_kept, time.min, tzinfo=timezone.utc)
     if dry_run:
-        return {"would_delete": [f"{c.container_id}/{c.log_date}" for c in candidates], "dry_run": True}
+        lines = db.scalar(select(func.count()).select_from(LogLine).where(LogLine.ts < cutoff))
+        return {"would_delete": [f"{c.container_id}/{c.log_date}" for c in candidates], "would_delete_index_lines": lines, "dry_run": True}
+    # searchable index rows follow the same UTC-day window as the files
+    index_deleted = 0
+    while True:
+        ids = db.scalars(select(LogLine.id).where(LogLine.ts < cutoff).limit(50000)).all()
+        if not ids:
+            break
+        index_deleted += db.execute(delete(LogLine).where(LogLine.id.in_(ids))).rowcount
+        db.commit()
     for f in candidates:
         # sanity guard against timezone mistakes: never delete a date inside the window unless explicitly expired
         if f.log_date in keep and f.expires_at > now:
@@ -94,7 +109,7 @@ def log_retention(db: Session, dry_run: bool = False) -> dict:
                 continue
         db.delete(s)
     db.commit()
-    return {"deleted": deleted, "failed": failed, "stale_uploads": len(stale), "oldest_kept": oldest_kept.isoformat()}
+    return {"deleted": deleted, "failed": failed, "index_lines_deleted": index_deleted, "stale_uploads": len(stale), "oldest_kept": oldest_kept.isoformat()}
 
 
 def token_cleanup(db: Session) -> dict:
@@ -115,8 +130,12 @@ def metric_retention(db: Session) -> dict:
     m = db.execute(delete(ServerMetric).where(ServerMetric.ts < now - timedelta(days=s.metric_retention_days))).rowcount
     h = db.execute(delete(ServerHeartbeat).where(ServerHeartbeat.ts < now - timedelta(days=s.heartbeat_retention_days))).rowcount
     j = db.execute(delete(JobRecord).where(JobRecord.started_at < now - timedelta(days=14))).rowcount
+    chk = db.execute(delete(MonitorCheck).where(MonitorCheck.ts < now - timedelta(days=s.monitor_check_retention_days))).rowcount
+    svc = db.execute(delete(ServiceSample).where(ServiceSample.ts < now - timedelta(days=s.metric_retention_days))).rowcount
+    ev = db.execute(delete(ContainerEvent).where(ContainerEvent.ts < now - timedelta(days=s.metric_retention_days))).rowcount
+    sp = db.execute(delete(Span).where(Span.start_ts < now - timedelta(days=s.span_retention_days))).rowcount
     db.commit()
-    return {"metrics": m, "heartbeats": h, "jobs": j}
+    return {"metrics": m, "heartbeats": h, "jobs": j, "monitor_checks": chk, "service_samples": svc, "container_events": ev, "spans": sp}
 
 
 def subscription_reconcile(db: Session) -> dict:
@@ -147,7 +166,15 @@ def stale_status(db: Session) -> dict:
     return {"expired_upload_sessions": n}
 
 
+def uptime_checks(db: Session) -> dict:
+    r = uptime.run_due(db)
+    if r["changed"]:
+        alerting.evaluate(db)  # alert on up/down changes right away instead of waiting for the next minute
+    return r
+
+
 JOBS = {
+    "uptime_checks": uptime_checks,
     "log_retention": log_retention,
     "token_cleanup": token_cleanup,
     "metric_retention": metric_retention,

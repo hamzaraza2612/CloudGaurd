@@ -64,6 +64,21 @@ class Settings(BaseSettings):
     stripe_secret_key: str = ""
     stripe_webhook_secret: str = ""
 
+    # outbound checks / webhooks: block private, loopback and link-local targets unless allowed.
+    # Self-hosted company installs usually want True (monitor internal services); public SaaS should keep False.
+    allow_private_targets: bool = False
+    monitor_check_retention_days: int = 30
+    monitor_min_interval: int = 30
+
+    # APM / OpenTelemetry
+    span_retention_days: int = 7
+    otlp_max_body_bytes: int = 8 * 1024 * 1024
+    rl_otlp_per_minute: int = 1200
+
+    # Incident explainer (optional AI summary)
+    anthropic_api_key: str = ""
+    ai_model: str = ""
+
     # rate limits (requests per window)
     rl_auth_per_minute: int = 10
     rl_enroll_per_minute: int = 10
