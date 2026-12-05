@@ -1,29 +1,65 @@
 # APM, traces and errors (OpenTelemetry)
 
-CloudGuard receives standard **OpenTelemetry** traces over OTLP/HTTP, so any language with an OTel SDK works, without a
-vendor agent.
+CloudGuard receives standard **OpenTelemetry** data, so every language with an OTel SDK works without a vendor agent:
+Python, Node.js, Java/Kotlin, .NET (Core and Framework, IIS), Go, PHP, Ruby, Rust, Elixir, C++, Swift/Android (mobile).
+Traces, metrics and logs are accepted over **OTLP/HTTP** (`/v1/traces`, `/v1/metrics`, `/v1/logs`, protobuf or JSON)
+and **OTLP/gRPC** on port 4317.
 
 1. **APM → Connect an app → Create ingest key** (admins). The key (`cgk_…`) is shown once; it is stored as a SHA-256 hash.
-2. Configure the app (example for any OTel SDK):
+2. Configure the app (any OTel SDK reads these):
    ```bash
    OTEL_SERVICE_NAME=checkout-api
-   OTEL_TRACES_EXPORTER=otlp
+   OTEL_RESOURCE_ATTRIBUTES=service.version=1.4.2,deployment.environment=production
    OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<your-domain>/v1/traces
+   OTEL_EXPORTER_OTLP_ENDPOINT=https://<your-domain>
    OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer cgk_...
+   OTEL_TRACES_EXPORTER=otlp
+   OTEL_METRICS_EXPORTER=otlp
+   OTEL_LOGS_EXPORTER=otlp
    ```
-   Python: `opentelemetry-instrument`, Node.js: `@opentelemetry/auto-instrumentations-node`, Java: the OTel java agent.
-   The setup page has copy-paste snippets.
+   For gRPC: `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and `OTEL_EXPORTER_OTLP_ENDPOINT=https://<your-domain>:4317` (open the port).
+   The setup page has copy-paste snippets for each language, the OpenTelemetry Collector and Docker Compose.
 
 ## What you get
-- **Services**: requests/min, error rate, p50/p95 latency (from entry spans: SERVER/CONSUMER or no parent).
-- **Service page**: latency and throughput charts, endpoints by total time, slowest database queries
-  (`db.query.text`/`db.statement`), recent and slowest traces, open errors.
-- **Trace waterfall** across services, with attributes, SQL and exceptions per span.
-- **Errors inbox**: exceptions (`exception` span events) grouped by service + type + message with numbers/ids
-  normalised, so one bug is one row. Resolve or ignore; a resolved error that happens again is **reopened**.
-- **Alerts**: *App error rate above %* and *App p95 latency above ms* (per service or all), evaluated over at least
-  5 minutes and only with 20+ requests, so quiet services don't flap.
+- **Services**: Apdex, requests/min, error rate, p50/p95 latency (from entry spans: SERVER/CONSUMER or no parent),
+  language and version (from `telemetry.sdk.language` and `service.version`).
+- **Service page**: Apdex with an editable target T per service (default 500 ms), **time per request by layer**
+  (application code, database, cache, external calls, messaging), response time, throughput, error rate, deployment
+  markers on every chart, transactions by total time, databases and external services called (with p95 and errors),
+  instances (`host.name`), slowest database queries, recent and slowest traces, open errors.
+- **Service map**: services and what they call (other services, databases, caches, external hosts, queues).
+- **Trace waterfall** across services with attributes, SQL and exceptions per span, plus **logs in context**: every log
+  line that carries the trace id.
+- **Errors inbox**: exceptions grouped by service + type + message; resolve or ignore; a resolved error that happens
+  again is **reopened**. The error page shows the logs of its latest trace.
+- **Deployments**: a new `service.version` is recorded automatically; CI can add one with
+  `POST /v1/deployments` and the ingest key (`{"service","version","revision","description"}`).
+- **App metrics** (OTLP metrics) in the `Metric` source of the query language and dashboards.
+- **Alerts**: *App error rate above %*, *App p95 latency above ms*, and **anomaly** rules on p95, error rate or throughput.
+
+## Query language, dashboards and SLOs
+- **Query** (CGQL), e.g. `SELECT percentile(duration, 95) FROM Transaction FACET service TIMESERIES SINCE 6 hours ago`.
+  Sources: Transaction, Span, Log, HostSample, Metric, PageView, Check.
+- **Dashboards**: widgets are CGQL queries (line, area, bar, pie, number, table). Without `SINCE` a widget follows the
+  global time picker.
+- **SLOs**: availability (APM), latency (APM, under N ms) or uptime (monitor) targets over 1–90 days, with SLI, error
+  budget left and 1 h / 6 h burn rate. An **SLO burn** alert rule fires when both the last hour and the last 5 minutes
+  burn faster than the threshold (default 14.4x).
+- **Anomaly** rules learn a baseline from the same hour of the day over the last 7 days (falling back to the last 24 h)
+  and fire on a deviation, with low / medium / high sensitivity.
+
+## Browser monitoring (RUM)
+**Browser → Create browser key** (public, `cgb_…`, can only send page data, optionally limited to your domains), then:
+```html
+<script src="https://<your-domain>/api/v1/rum.js" data-key="cgb_..." data-app="shop" defer></script>
+```
+You get page views, sessions, Core Web Vitals at p75 (LCP, INP, CLS, FCP, TTFB) with Google's ratings, page load
+time, slowest pages, JavaScript errors and the device split. No cookies; query strings and fragments are never sent.
+Browsers only send to an HTTPS address with a trusted certificate.
+
+## Not included
+Continuous profiling and native mobile crash reporting are not built; mobile apps can send traces through the
+OpenTelemetry Swift/Android SDKs.
 
 ## Limits and privacy
 - 8 MB per request (gzip supported, decompression capped), 20 000 spans per request, 1 200 requests/min per org.

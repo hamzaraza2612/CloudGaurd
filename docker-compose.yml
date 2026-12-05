@@ -97,6 +97,11 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "cloudguard.otlp_grpc"]
     environment: *api-env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 4317), 3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }

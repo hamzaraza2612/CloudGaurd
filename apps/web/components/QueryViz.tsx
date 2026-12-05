@@ -57,6 +57,9 @@ export function QueryViz({ result, viz, tz, unit, height = 220 }: { result: Quer
     return <TimeChart series={series} unit={u} tz={tz} height={height} stacked={kind === "area"} bucketSeconds={result.bucket_seconds} />;
   }
   const rows = result.rows || [];
+  if (!rows.length || (result.facet && rows.every((r) => r.facet == null && cols.every((c) => r[c] == null || r[c] === 0)))) {
+    return <div className="flex h-24 items-center justify-center rounded-lg bg-zinc-50 text-sm text-zinc-500 dark:bg-zinc-950">No data in this range</div>;
+  }
   if (kind === "number" && !result.facet) {
     return (
       <div className="flex flex-wrap gap-6">

@@ -1,6 +1,6 @@
 # CloudGuard — Project Status
 
-_Last updated: 2026-12-04 — v0.2: MVP plus uptime/status page, alert channels, service monitoring, incident explainer, log search and OpenTelemetry APM._
+_Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux agent, full APM (Apdex, map, deployments, metrics/logs, gRPC), query language, dashboards, SLOs, anomaly alerts, browser monitoring, multi-step checks, dark/light redesign._
 
 ## Done
 - **API** (FastAPI, SQLAlchemy 2, Alembic): auth (register, login, logout, verify email, forgot/reset), orgs, roles, invitations, ownership transfer,
@@ -26,7 +26,23 @@ _Last updated: 2026-12-04 — v0.2: MVP plus uptime/status page, alert channels,
 - **Web**: Uptime, Status page, Alert channels, Log search, APM, Service, Trace, Errors, Connect-an-app, explainer panel,
   server services/events. Docs: docs/MONITORING.md, docs/APM.md.
 
+## Added in 0.3
+- **Agents**: Linux 0.3 (CPU breakdown, per-core, disk I/O, inodes, TCP, processes, container stats); Windows PowerShell
+  agent with install script; Kubernetes cluster agent with read-only RBAC manifest.
+- **APM**: Apdex, layer breakdown, externals, instances, service map, deployments, OTLP metrics + logs, gRPC receiver
+  (`otlp-grpc` service, nginx 4317), logs in context.
+- **Explore**: CGQL query API and explorer, dashboards, SLOs; anomaly and SLO-burn alert rules.
+- **Browser (RUM)**: `rum.js`, public `cgb_` keys with origin allow-list, Core Web Vitals pages.
+- **Uptime**: multi-step API checks with extracted variables; monitor and channel edit forms.
+- **Web**: dark/light theme, global time picker, grouped nav, pages: service map, query, dashboards, SLOs, browser,
+  add-server tabs for Linux/Windows/Kubernetes, setup snippets for every language.
+
 ## Test results
+- 0.3: API 71 passed, agent 9 passed, web lint + typecheck + 4 unit tests + production build OK.
+- Real stack 0.3 (Docker, nginx/TLS): OTLP traces/logs/metrics over HTTP and gRPC (bad key → UNAUTHENTICATED),
+  deployment marker, service map, trace logs, log search by trace id, CGQL, dashboard, SLO, SLO-burn and anomaly rules,
+  multi-step check, RUM collect (wrong origin → 403, browser key on /v1/traces → 401); real Linux agent 0.3 enrolled and
+  sent CPU breakdown, disk I/O, 144 processes and 11 container stats; 20 pages in dark and light, no console errors, 390 px OK.
 - API 0.2: 61 passed (adds uptime, channels, status page, services, events, log search, explainer, AI call shape, OTLP ingest, APM, errors, APM alerts).
 - Real stack 0.2: real OTel Python SDK → nginx /v1/traces (protobuf+gzip) → APM; agent checks on real MySQL 8.4, PostgreSQL 16, Redis 7, Nginx; Redis stopped + container SIGKILL → alerts delivered to a signed webhook, explainer links the Redis outage and the exit 137; 17 UI screens, no console errors, 390 px OK.
 - API 0.1: 39 passed (auth, orgs, tenancy isolation, agent, metrics, logs incl. retention/410/checksum/idempotency, alerts, billing/402, Stripe webhook).
@@ -40,10 +56,15 @@ _Last updated: 2026-12-04 — v0.2: MVP plus uptime/status page, alert channels,
 ## Known limitations (post-MVP)
 - Live tail is polling: new lines appear after ~10–15 s (agent upload interval + 3 s UI poll).
 - Log de-duplication window assumes < ~20k lines per container in 6 s.
-- No MFA/SSO, no Kubernetes, no non-Docker log sources, no SMS channel.
-- APM is traces only (no OTLP metrics/logs yet); spans are stored in Postgres, fine for tens of millions of spans/week; move to ClickHouse beyond that.
+- No MFA/SSO, no SMS channel. Log sources: Docker containers, Windows event logs and OTLP logs (no plain log files yet).
+- Spans, logs and metrics are stored in Postgres, fine for tens of millions of spans/week; move to ClickHouse beyond that.
 - Uptime checks run from one location (the CloudGuard server); no multi-region confirmation yet.
 - WhatsApp needs a Meta Business account and an approved template for business-initiated messages.
 - The AI summary was tested with a mocked client; set CG_ANTHROPIC_API_KEY and try it on a real alert before relying on it.
 - Stripe flow is unit-tested with signed webhooks; verify against a live Stripe account before charging customers.
 - Single-host deployment; for HA use managed Postgres/Redis and S3 log storage.
+- The Windows agent has not been run on a real Windows host yet (PowerShell was not available in the build environment);
+  its API side is tested. Try it on one server first.
+- The Kubernetes agent was tested against a mocked Kubernetes API, not a live cluster.
+- No continuous profiling and no native mobile SDK; mobile apps can send OpenTelemetry traces.
+- Browser monitoring needs CloudGuard behind a trusted HTTPS certificate (a domain); self-signed certificates are refused by browsers.

@@ -11,6 +11,12 @@
 - Default alert rules: *Website or endpoint down* (critical) and *TLS certificate expiring* (warning, monitor's
   "warn days before expiry" setting, default 14).
 
+### Multi-step API checks
+Type **Multi-step API check**: up to 10 HTTP requests run in order, each with its own method, headers, body, expected
+status and required text. Save a value from a response and reuse it later as `{{name}}` (in the path, query, headers or
+body, never the host): `token = json:access_token`, `id = regex:order-(\d+)`, `loc = header:Location`. Every step's
+address passes the same private-network guard as single checks. The check fails at the first failing step and says which.
+
 ## Alert channels (Alert channels)
 Each channel has a minimum severity and can also send "resolved" messages. Secrets are encrypted at rest (Fernet,
 key derived from `CG_SECRET_KEY`) and masked in the UI. **Send test** checks delivery; the last error is shown.

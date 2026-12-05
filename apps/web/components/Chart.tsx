@@ -11,11 +11,11 @@ export const PALETTE = ["#4f8cff", "#22c27a", "#f5b25b", "#c084fc", "#ff7a80", "
 
 export function fmtValue(v: number | null | undefined, unit: Unit, compact = false): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
-  if (unit === "%") return `${v >= 10 || compact ? Math.round(v) : v.toFixed(1)}%`;
+  if (unit === "%") return `${v >= 10 || (compact && v >= 1) ? Math.round(v) : v.toFixed(1)}%`;
   if (unit === "ms") return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)} s` : `${v >= 100 || compact ? Math.round(v) : v.toFixed(1)} ms`;
   if (unit === "B/s") return `${bytes(v, compact ? 0 : 1)}/s`;
   if (unit === "B") return bytes(v, compact ? 0 : 1);
-  if (unit === "rpm") return `${v >= 100 || compact ? Math.round(v) : v.toFixed(1)} rpm`;
+  if (unit === "rpm") return `${v >= 100 || (compact && v >= 10) ? Math.round(v) : v.toFixed(1)} rpm`;
   if (unit === "s") return `${v.toFixed(2)} s`;
   const a = Math.abs(v);
   if (a >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
@@ -46,7 +46,9 @@ export function TimeChart({ series, unit = "", height = 200, stacked = false, ma
   const stackTop = times.map((t) => shown.reduce((acc, _s, i) => acc + (lookup[i].get(t) ?? 0), 0));
   const allVals = stacked ? stackTop : shown.flatMap((s) => s.points.map((p) => p.v).filter((v): v is number => v !== null));
   const empty = times.length === 0 || allVals.length === 0;
-  const top = max ?? Math.max(unit === "%" ? 10 : 1e-9, ...allVals, threshold ?? 0) * 1.15;
+  const peak = Math.max(unit === "%" ? 10 : 1e-9, ...allVals, threshold ?? 0);
+  // percentages never need headroom above 100
+  const top = max ?? (unit === "%" && peak <= 100 ? Math.min(100, peak * 1.15) : peak * 1.15);
   const t0 = empty ? 0 : new Date(times[0]).getTime(), t1 = empty ? 1 : new Date(times[times.length - 1]).getTime();
   const x = (t: number) => L + (t1 === t0 ? 0.5 : (t - t0) / (t1 - t0)) * (w - L - R);
   const y = (v: number) => T + (1 - Math.min(v, top) / top) * (H - T - B);

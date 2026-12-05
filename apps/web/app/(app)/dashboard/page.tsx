@@ -45,7 +45,7 @@ function Signals() {
       <Tile href="/apm" title="Applications (1h)" value={svcs.length ? `${svcs.length} service${svcs.length > 1 ? "s" : ""}` : "Not connected"}
         sub={worst ? `apdex ${minApdex != null ? minApdex.toFixed(2) : "—"} · worst errors ${worst.error_rate}% (${worst.service})` : "Connect an app with OpenTelemetry"}
         tone={worst && worst.error_rate >= 5 ? "red" : worst && worst.error_rate >= 1 ? "amber" : svcs.length ? "green" : undefined} />
-      <Tile href="/browser" title="Browser (24h)" value={apps.length ? `${views.toLocaleString()} views` : "Not connected"} sub={apps.length ? `${apps.length} site${apps.length > 1 ? "s" : ""} · ${jsErr} JS errors` : "Add the browser script"} tone={jsErr ? "amber" : undefined} />
+      <Tile href="/browser" title="Browser (24h)" value={apps.length ? `${views.toLocaleString()} view${views === 1 ? "" : "s"}` : "Not connected"} sub={apps.length ? `${apps.length} site${apps.length > 1 ? "s" : ""} · ${jsErr} JS errors` : "Add the browser script"} tone={jsErr ? "amber" : undefined} />
       <Tile href="/slos" title="SLOs" value={slos.length ? (breached ? `${breached} breached` : risk ? `${risk} at risk` : "All healthy") : "None yet"} sub={slos.length ? `${slos.length} objective${slos.length > 1 ? "s" : ""}` : "Set a reliability target"}
         tone={breached ? "red" : risk ? "amber" : slos.length ? "green" : undefined} />
       <Tile href="/uptime" title="Uptime checks" value={mons.length ? (down ? `${down} down` : "All up") : "None yet"} sub={mons.length ? `${mons.length} monitor${mons.length > 1 ? "s" : ""}` : "Watch a URL or port"} tone={down ? "red" : mons.length ? "green" : undefined} />

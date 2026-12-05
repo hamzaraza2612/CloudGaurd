@@ -5,7 +5,8 @@
 |---|---|
 | nginx | TLS termination, HTTP→HTTPS, rate limits (auth 20/min, api 30/s per IP), routes `/api` → api, `/` → web |
 | web | Next.js standalone server |
-| api | FastAPI (uvicorn, 2 workers), serves agent downloads at `/api/v1/install.sh` |
+| api | FastAPI (uvicorn, 2 workers), serves agent downloads at `/api/v1/agent/install.sh`, `install.ps1` and `kubernetes.yaml`; OTLP/HTTP at `/v1/*` |
+| otlp-grpc | OTLP/gRPC receiver; nginx terminates TLS on port 4317 and forwards to it |
 | worker | Celery worker running jobs |
 | scheduler | Celery beat: alert eval (1 min), stale status (1 min), log retention (hourly), metric retention, token cleanup, subscription reconcile |
 | migrate | one-shot `alembic upgrade head` |
@@ -19,7 +20,7 @@ Container logs of the stack itself use json-file rotation (10 MB × 3).
 `/.well-known/acme-challenge/` is served from the `certbot-www` volume.
 
 ## Firewall
-Allow inbound 80/tcp and 443/tcp (plus SSH). Monitored servers only need outbound HTTPS to the platform.
+Allow inbound 80/tcp and 443/tcp (plus SSH), and 4317/tcp only if apps send OTLP over gRPC (`CG_OTLP_GRPC_PORT`). Monitored servers only need outbound HTTPS to the platform.
 ```bash
 ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw enable
 ```
