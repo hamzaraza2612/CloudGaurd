@@ -217,7 +217,7 @@ def monitor_checks(monitor_id: uuid.UUID, hours: int = Query(24, ge=1, le=720), 
 
 class ChannelIn(Strict):
     name: str = Field(min_length=1, max_length=120)
-    kind: Literal["slack", "telegram", "webhook", "whatsapp"]
+    kind: Literal["email", "sms", "slack", "telegram", "webhook", "whatsapp"]
     config: dict
     min_severity: Literal["info", "warning", "critical"] = "warning"
     notify_resolved: bool = True
@@ -232,8 +232,8 @@ class ChannelPatch(Strict):
     enabled: bool | None = None
 
 
-REQUIRED = {"slack": ("url",), "telegram": ("bot_token", "chat_id"), "webhook": ("url",), "whatsapp": ("access_token", "phone_number_id", "to")}
-ALLOWED = {"slack": ("url",), "telegram": ("bot_token", "chat_id"), "webhook": ("url", "secret"),
+REQUIRED = {"email": ("to",), "sms": ("account_sid", "auth_token", "from_number", "to"), "slack": ("url",), "telegram": ("bot_token", "chat_id"), "webhook": ("url",), "whatsapp": ("access_token", "phone_number_id", "to")}
+ALLOWED = {"email": ("to",), "sms": ("account_sid", "auth_token", "from_number", "to"), "slack": ("url",), "telegram": ("bot_token", "chat_id"), "webhook": ("url", "secret"),
            "whatsapp": ("access_token", "phone_number_id", "to", "template", "language", "api_version")}
 
 
@@ -258,6 +258,18 @@ def _clean_config(kind: str, cfg: dict) -> dict:
         raise HTTPException(status_code=422, detail="'to' must be phone numbers in international format, comma separated")
     if kind == "whatsapp" and "api_version" in out and not re.fullmatch(r"v[0-9]{1,3}\.[0-9]", out["api_version"]):
         raise HTTPException(status_code=422, detail="api_version looks like v21.0")
+    if kind == "email":
+        addrs = channels.split_list(out["to"])
+        if not addrs or len(addrs) > 50 or not all(re.fullmatch(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+", a) for a in addrs):
+            raise HTTPException(status_code=422, detail="'to' must be email addresses, comma separated")
+        out["to"] = ", ".join(addrs)
+    if kind == "sms":
+        nums = channels.split_list(out["to"])
+        if not nums or not all(re.fullmatch(r"\+[0-9]{8,15}", t) for t in nums + [out["from_number"]]):
+            raise HTTPException(status_code=422, detail="Phone numbers must be in international format, e.g. +923001234567")
+        if not re.fullmatch(r"AC[0-9a-fA-F]{32}", out["account_sid"]):
+            raise HTTPException(status_code=422, detail="account_sid is the Twilio Account SID that starts with AC")
+        out["to"] = ", ".join(nums)
     if kind == "telegram" and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", out["bot_token"]):
         raise HTTPException(status_code=422, detail="bot_token should look like 123456:ABC…")
     return out

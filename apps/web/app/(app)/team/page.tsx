@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Button, Card, Confirm, ErrorBox, Field, Input, Notice, PageHeader, Select, Spinner, Table } from "@/components/ui";
+import { Button, Card, Confirm, ErrorBox, Field, Input, Notice, PageHeader, Select, Spinner, Table, Pill } from "@/components/ui";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
 import { dt } from "@/lib/format";
@@ -24,7 +24,7 @@ export default function Team() {
       <PageHeader title="Team" subtitle={ROLE_HELP} />
       <ErrorBox error={err} />
       <Card className="mb-4" title="Members">
-        <Table head={["Member", "Role", "Joined", ""]}>
+        <Table head={["Member", "Role", "2FA", "Joined", ""]}>
           {data.members.map((m: any) => (
             <tr key={m.id}>
               <td><div className="font-medium">{m.name || m.email}</div><div className="text-xs text-zinc-500">{m.email}</div></td>
@@ -33,6 +33,7 @@ export default function Team() {
                   <option value="admin">Admin</option><option value="operator">Operator</option><option value="viewer">Viewer</option>
                 </Select>
               ) : <span className="capitalize">{m.role}</span>}</td>
+              <td>{m.mfa_enabled ? <Pill tone="green">On</Pill> : <Pill tone="amber">Off</Pill>}</td>
               <td className="whitespace-nowrap text-zinc-500">{dt(m.joined_at, tz, { timeStyle: undefined })}</td>
               <td className="whitespace-nowrap">
                 {can("owner") && m.role !== "owner" && <Button variant="ghost" onClick={() => setTransfer(m)}>Make owner</Button>}

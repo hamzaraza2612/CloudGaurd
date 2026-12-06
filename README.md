@@ -34,7 +34,7 @@ one-line install command it shows on each server you want to monitor.
 
 Docs: [Installation](docs/INSTALLATION.md) · [Deployment](docs/DEPLOYMENT.md) ·
 [Agent](docs/AGENT_INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [API](docs/API.md) ·
-[Security](docs/SECURITY.md) · [Backup/Restore](docs/BACKUP_RESTORE.md) ·
+[Security](docs/SECURITY.md) · [2FA/SSO](docs/SSO_2FA.md) · [Backup/Restore](docs/BACKUP_RESTORE.md) ·
 [Troubleshooting](docs/TROUBLESHOOTING.md) · [Decisions](DECISIONS.md) · [Status](PROJECT_STATUS.md)
 
 ## Development

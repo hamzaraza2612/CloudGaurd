@@ -21,6 +21,9 @@ export default function Rules() {
   const rules = useApi<any>("/alert-rules");
   const servers = useApi<any>("/servers");
   const slos = useApi<any>(can("admin") ? "/slos" : null);
+  const policies = useApi<any>("/oncall/policies");
+  const pols: any[] = policies.data?.items || [];
+  const defPol = pols.find((p) => p.is_default);
   const [base, setBase] = useState("cpu_percent");
   const [metric, setMetric] = useState("cpu_percent");
   const [err, setErr] = useState<unknown>(null);
@@ -39,7 +42,7 @@ export default function Rules() {
       <ErrorBox error={err} />
       {rules.loading ? <Spinner /> : rules.error ? <ErrorBox error={rules.error} retry={rules.reload} /> : (
         <Card className="mb-4">
-          <Table head={["Name", "Condition", "For", "Severity", "Scope", "Email", "Enabled", ""]}>
+          <Table head={["Name", "Condition", "For", "Severity", "Scope", "Email", "Paging", "Enabled", ""]}>
             {rules.data.items.map((r: any) => (
               <tr key={r.id}>
                 <td className="font-medium">{r.name}</td>
@@ -48,6 +51,14 @@ export default function Rules() {
                 <td className="capitalize">{r.severity}</td>
                 <td>{r.service ? `Service ${r.service}` : r.metric === "slo_burn" ? "SLO" : SERVER_SCOPED.includes(r.metric) || (r.metric === "anomaly" && !String(r.params?.base_metric).startsWith("apm_")) ? name(r.server_id) : r.metric.startsWith("apm_") || r.metric === "anomaly" ? "All services" : "All monitors"}</td>
                 <td>{r.notify_email ? "Yes" : "No"}</td>
+                <td>{admin && pols.length ? (
+                  <Select aria-label="Escalation policy" className="!min-h-8 !w-auto py-0 text-xs" value={r.escalation_policy_id || ""} onChange={async (e) => {
+                    try { await api(`/alert-rules/${r.id}`, { method: "PATCH", body: { escalation_policy_id: e.target.value || null } }); rules.reload(); } catch (x) { setErr(x); }
+                  }}>
+                    <option value="">{defPol ? `Default (${defPol.name})` : "No paging"}</option>
+                    {pols.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </Select>
+                ) : <span className="text-xs text-zinc-500">{pols.find((p) => p.id === r.escalation_policy_id)?.name || (defPol ? "Default" : "—")}</span>}</td>
                 <td><input type="checkbox" aria-label="Enabled" disabled={!admin} checked={r.enabled} onChange={async (e) => { try { await api(`/alert-rules/${r.id}`, { method: "PATCH", body: { enabled: e.target.checked } }); rules.reload(); } catch (x) { setErr(x); } }} className="h-4 w-4" /></td>
                 <td>{admin && <Button variant="ghost" onClick={() => setDel(r)}>Delete</Button>}</td>
               </tr>
@@ -67,6 +78,7 @@ export default function Rules() {
                 severity: f.get("severity"), server_id: serverScoped ? f.get("server") || null : null,
                 params: metric === "anomaly" ? { base_metric: base, sensitivity: f.get("sensitivity") } : metric === "slo_burn" ? { slo_id: f.get("slo") } : null,
                 service: apm ? String(f.get("service") || "").trim() || null : null, notify_email: f.get("email") === "on",
+                escalation_policy_id: f.get("policy") || null,
               } });
               (e.target as HTMLFormElement).reset();
               rules.reload();
@@ -82,6 +94,9 @@ export default function Rules() {
             <Field label="Severity"><Select id="rule-sev" name="severity" defaultValue="warning"><option value="info">Info</option><option value="warning">Warning</option><option value="critical">Critical</option></Select></Field>
             {serverScoped && <Field label="Server"><Select id="rule-server" name="server" defaultValue=""><option value="">All servers</option>{servers.data?.items.map((s: any) => <option key={s.id} value={s.id}>{s.name}</option>)}</Select></Field>}
             {apm && <Field label="Service (optional)" hint="Empty means every service."><Input name="service" maxLength={120} placeholder="checkout-api" /></Field>}
+            <Field label="Page people with" hint="Escalation policies are set up on the On-call page.">
+              <Select name="policy" defaultValue=""><option value="">{defPol ? `Default policy (${defPol.name})` : "No paging"}</option>{pols.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</Select>
+            </Field>
             <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="email" defaultChecked className="h-4 w-4" /> Email verified members (when email is configured)</label>
             <div className="md:col-span-3"><Button type="submit">Create rule</Button></div>
           </form>

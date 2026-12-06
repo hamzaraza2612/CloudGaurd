@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, Bell as BellIcon, BookOpen, Boxes, Bug, ChevronDown, CreditCard, Gauge, Globe, LayoutDashboard, LayoutGrid, LogOut, LucideIcon, Menu,
-  Network, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users,
+  Network, PhoneCall, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users, Wrench,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
@@ -36,6 +36,8 @@ const NAV: { group?: string; items: NavItem[] }[] = [
   ] },
   { group: "Alerting", items: [
     { href: "/alerts", label: "Alerts", icon: Siren },
+    { href: "/oncall", label: "On-call", icon: PhoneCall },
+    { href: "/maintenance", label: "Maintenance", icon: Wrench },
     { href: "/channels", label: "Alert channels", icon: Send },
   ] },
   { group: "Manage", items: [
@@ -208,7 +210,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   useEffect(() => setMenu(false), [path]);
   useEffect(() => {
     if (me && !me.active_organization) router.replace("/onboarding");
-  }, [me, router]);
+    // an organization that requires 2FA blocks every page until the user turns it on
+    else if (me?.mfa_setup_required && path !== "/profile") router.replace("/profile");
+  }, [me, router, path]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((p) => !p); }

@@ -1,16 +1,20 @@
 import uuid
 from datetime import timedelta
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import audit, billing, emailer, ratelimit
+from .. import audit, billing, emailer, ratelimit, sso
 from ..config import get_settings
 from ..db import get_db, utcnow
 from ..deps import Auth, OrgCtx, current_auth, not_found, org_ctx, require
 from ..models import AuditLog, Invitation, Organization, OrganizationMember, User, UserSession
-from ..schemas import InviteIn, MemberPatchIn, OrgCreateIn, OrgPatchIn
+from ..crypto import encrypt_json
+from ..schemas import InviteIn, MemberPatchIn, OrgCreateIn, OrgPatchIn, Strict
 from ..security import new_token, token_hash
 
 router = APIRouter(prefix="/api/v1", tags=["organizations"])
@@ -43,12 +47,18 @@ def me_payload(db: Session, user: User, sess: UserSession) -> dict:
             "timezone": user.timezone,
             "email_verified": user.email_verified_at is not None,
             "is_platform_admin": user.is_platform_admin,
+            "phone": user.phone,
+            "mfa_enabled": user.totp_enabled_at is not None,
+            "recovery_codes_left": len(user.recovery_codes or []) if user.totp_enabled_at else 0,
         },
         "organizations": orgs,
         "active_organization": active,
         "csrf_token": sess.csrf_token,
         "email_configured": emailer.email_configured(),
         "edition": "company" if get_settings().company else "saas",
+        "auth_method": sess.auth_method,
+        "mfa_setup_required": bool(active) and user.totp_enabled_at is None and sess.auth_method != "sso"
+        and any(o.require_2fa for m, o in rows if str(o.id) == active["id"]),
     }
 
 
@@ -95,7 +105,76 @@ def patch_current(body: OrgPatchIn, request: Request, ctx: OrgCtx = Depends(requ
 
 
 def _member_out(m: OrganizationMember) -> dict:
-    return {"id": str(m.id), "user_id": str(m.user_id), "email": m.user.email, "name": m.user.name, "role": m.role, "joined_at": m.created_at}
+    return {"id": str(m.id), "user_id": str(m.user_id), "email": m.user.email, "name": m.user.name, "role": m.role, "joined_at": m.created_at,
+            "mfa_enabled": m.user.totp_enabled_at is not None, "has_phone": bool(m.user.phone)}
+
+
+# ------------------------------------------------------------------ security: required 2FA and single sign-on
+class SsoIn(Strict):
+    issuer: str = Field(min_length=8, max_length=300)
+    client_id: str = Field(min_length=1, max_length=300)
+    client_secret: str = Field(default="", max_length=500)  # blank = keep the stored one
+    allowed_domains: str = Field(default="", max_length=500)
+    default_role: Literal["viewer", "operator", "admin"] = "viewer"
+    auto_provision: bool = False
+
+
+class SecurityIn(Strict):
+    require_2fa: bool | None = None
+    sso_enabled: bool | None = None
+    sso_enforced: bool | None = None
+    sso: SsoIn | None = None
+
+
+def _security_out(org: Organization) -> dict:
+    cfg = sso.config(org) or {}
+    return {
+        "require_2fa": org.require_2fa, "sso_enabled": org.sso_enabled, "sso_enforced": org.sso_enforced,
+        "sso": {k: cfg.get(k) for k in ("issuer", "client_id", "allowed_domains", "default_role", "auto_provision")} | {"has_secret": bool(cfg.get("client_secret"))} if cfg else None,
+        "callback_url": get_settings().public_url.rstrip("/") + "/api/v1/auth/sso/callback",
+    }
+
+
+@router.get("/organizations/current/security")
+def get_security(ctx: OrgCtx = Depends(require("admin"))):
+    return _security_out(ctx.org)
+
+
+@router.put("/organizations/current/security")
+def put_security(body: SecurityIn, request: Request, ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get_db)):
+    org = ctx.org
+    if body.sso is not None:
+        old = sso.config(org) or {}
+        new = body.sso.model_dump()
+        if not new["client_secret"]:
+            new["client_secret"] = old.get("client_secret", "")
+        if not new["issuer"].startswith("https://") and not (new["issuer"].startswith("http://") and get_settings().allow_private_targets):
+            raise HTTPException(status_code=422, detail="Issuer URL must start with https://")
+        org.sso_config_encrypted = encrypt_json(new)
+    if body.sso_enabled:
+        cfg = sso.config(org)
+        if not cfg:
+            raise HTTPException(status_code=422, detail="Save the identity provider settings first")
+        try:
+            sso.discover(cfg["issuer"])  # fail now, not when people try to sign in
+        except sso.SsoError as exc:
+            raise HTTPException(status_code=422, detail=f"Cannot use this issuer: {exc}") from exc
+    if body.sso_enabled is not None:
+        org.sso_enabled = body.sso_enabled
+    if body.sso_enforced is not None:
+        if body.sso_enforced and not org.sso_enabled:
+            raise HTTPException(status_code=422, detail="Turn on single sign-on before enforcing it")
+        org.sso_enforced = body.sso_enforced and org.sso_enabled
+    if not org.sso_enabled:
+        org.sso_enforced = False
+    if body.require_2fa is not None:
+        if body.require_2fa and ctx.user.totp_enabled_at is None and ctx.session.auth_method != "sso":
+            raise HTTPException(status_code=422, detail="Turn on two-factor authentication for your own account first")
+        org.require_2fa = body.require_2fa
+    audit.record(db, "organization.security_changed", request=request, org_id=org.id, actor_id=ctx.user.id,
+                 meta={"require_2fa": org.require_2fa, "sso_enabled": org.sso_enabled, "sso_enforced": org.sso_enforced})
+    db.commit()
+    return _security_out(org)
 
 
 @router.get("/organizations/current/members")

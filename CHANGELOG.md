@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0 — 2026-12-06
+- **Two-factor authentication** (TOTP, any authenticator app) with QR setup, 10 one-time recovery codes, replay
+  protection, and an organization switch to **require 2FA** for everyone.
+- **Single sign-on (OpenID Connect)**: Google, Microsoft Entra ID, Okta, Keycloak…; allowed email domains, optional
+  account creation on first sign-in, and "only SSO" with owner break-glass. See docs/SSO_2FA.md.
+- New alert channels: **Email** (SMTP) and **SMS** (Twilio).
+- **Maintenance windows**: everything, one host, one check or one APM service; alerts are recorded but nobody is notified.
+  **Snooze** on a single alert.
+- **On-call schedules** (daily/weekly rotation, time zones, overrides) and **escalation policies** (steps with delays,
+  people/schedules/channels, repeat, minimum severity, default or per rule). People are paged in-app, by email and SMS.
+- Profile & security page (mobile number for SMS), 2FA column on Team, migration 0005.
+
 ## 0.4.0 — 2026-12-06
 - **Company edition** (`CG_EDITION=company`, default in Docker Compose): single company, no plans or billing, invitation-only
   sign-up, first-run setup creates the owner. See docs/COMPANY_EDITION.md.

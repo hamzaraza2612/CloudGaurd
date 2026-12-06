@@ -8,6 +8,9 @@ import { ago } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 
 const KINDS: Record<string, { label: string; fields: [string, string, string?, boolean?][]; help: string }> = {
+  email: { label: "Email", fields: [["to", "Send to", "ops@yourcompany.com, noc@yourcompany.com"]], help: "Sends through the server's SMTP settings (CG_SMTP_HOST). Use a team mailbox or distribution list." },
+  sms: { label: "SMS (Twilio)", fields: [["account_sid", "Account SID", "AC…"], ["auth_token", "Auth token", "", true], ["from_number", "From number", "+15550001234"], ["to", "Send to", "+923001234567, +923331234567"]],
+    help: "Uses your Twilio account (twilio.com → Console → Account SID and Auth token, plus a Twilio phone number). On-call paging also texts people through this account." },
   slack: { label: "Slack", fields: [["url", "Incoming webhook URL", "https://hooks.slack.com/services/…", true]], help: "In Slack: Apps → Incoming Webhooks → Add to a channel, then paste the URL." },
   telegram: { label: "Telegram", fields: [["bot_token", "Bot token", "123456:ABC…", true], ["chat_id", "Chat ID", "-1001234567890"]], help: "Create a bot with @BotFather, add it to your group, and use the group's chat id." },
   whatsapp: { label: "WhatsApp (Meta Cloud API)", fields: [["access_token", "Access token", "EAAG…", true], ["phone_number_id", "Phone number ID", "1234567890"], ["to", "Send to", "+923001234567, +923331234567"], ["template", "Template name (optional)", "cloudguard_alert"], ["language", "Template language (optional)", "en"]],
@@ -18,7 +21,7 @@ const KINDS: Record<string, { label: string; fields: [string, string, string?, b
 export default function Channels() {
   const { can } = useSession();
   const ch = useApi<any>("/notification-channels");
-  const [kind, setKind] = useState("slack");
+  const [kind, setKind] = useState("email");
   const [err, setErr] = useState<unknown>(null);
   const [msg, setMsg] = useState("");
   const [del, setDel] = useState<any>(null);
@@ -27,7 +30,7 @@ export default function Channels() {
   const admin = can("admin");
   return (
     <>
-      <PageHeader title="Alert channels" subtitle="Where alerts are sent besides email: Slack, Telegram, WhatsApp or your own webhook. Secrets are encrypted at rest." />
+      <PageHeader title="Alert channels" subtitle="Where alerts are sent: email, SMS, Slack, Telegram, WhatsApp or your own webhook. Secrets are encrypted at rest." />
       <ErrorBox error={err} />
       {msg && <Notice>{msg}</Notice>}
       {!admin && <Notice tone="amber">Only admins can add or change alert channels.</Notice>}

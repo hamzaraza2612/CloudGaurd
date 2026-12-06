@@ -90,6 +90,9 @@ def org_ctx(auth: Auth = Depends(current_auth), db: Session = Depends(get_db)) -
     org = db.get(Organization, member.organization_id)
     if org.is_suspended:
         raise HTTPException(status_code=403, detail="Organization is suspended")
+    if org.require_2fa and auth.user.totp_enabled_at is None and auth.session.auth_method != "sso":
+        # sessions from single sign-on rely on the identity provider's own second factor
+        raise HTTPException(status_code=403, detail="Your organization requires two-factor authentication. Turn it on in Profile & security.")
     return OrgCtx(user=auth.user, session=auth.session, org=org, role=member.role)
 
 

@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta, timezone
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from . import alerting, billing, logstore, uptime
+from . import alerting, billing, logstore, oncall, uptime
 from .config import get_settings
 from .db import session_factory, utcnow
 from .models import (
@@ -166,6 +166,10 @@ def alert_eval(db: Session) -> dict:
     return alerting.evaluate(db)
 
 
+def escalations(db: Session) -> dict:
+    return oncall.run(db)
+
+
 def stale_status(db: Session) -> dict:
     # Connection state is computed on read from last_seen_at; offline alerts come from alert_eval.
     # This job closes upload sessions that can no longer complete.
@@ -190,5 +194,6 @@ JOBS = {
     "metric_retention": metric_retention,
     "subscription_reconcile": subscription_reconcile,
     "alert_eval": alert_eval,
+    "escalations": escalations,
     "stale_status": stale_status,
 }

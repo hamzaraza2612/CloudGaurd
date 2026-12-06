@@ -40,6 +40,7 @@ class ResetIn(Strict):
 class ProfileIn(Strict):
     name: str | None = Field(default=None, max_length=120)
     timezone: str | None = Field(default=None, max_length=64)
+    phone: str | None = Field(default=None, max_length=32, pattern=r"^(\+[0-9]{8,15})?$")  # "" clears it
 
 
 class PasswordChangeIn(Strict):
@@ -303,6 +304,7 @@ class AlertRuleIn(Strict):
     params: AlertParams | None = None
     enabled: bool = True
     notify_email: bool = True
+    escalation_policy_id: uuid.UUID | None = None
 
 
 class AlertRulePatch(Strict):
@@ -313,6 +315,7 @@ class AlertRulePatch(Strict):
     enabled: bool | None = None
     notify_email: bool | None = None
     params: AlertParams | None = None
+    escalation_policy_id: uuid.UUID | None = None
 
 
 class CheckoutIn(Strict):

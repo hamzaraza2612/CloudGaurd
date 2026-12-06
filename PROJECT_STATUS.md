@@ -42,7 +42,16 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 - **Overview** rebuilt on `/api/v1/overview` (health banner, KPIs with trends, fleet charts, host table + map, Docker top
   containers, problem containers, alerts, events); **Containers** fleet page; Ctrl+K search; account menu; Inter + icons.
 
+## Added in 0.5
+- 2FA (TOTP + recovery codes, org-wide requirement), OIDC single sign-on, email and SMS (Twilio) channels, maintenance
+  windows and snooze, on-call schedules and escalation policies. Docs: docs/SSO_2FA.md, docs/MONITORING.md.
+
 ## Test results
+- 0.5: API 89 passed (adds 2FA/recovery codes/session revocation, org 2FA requirement, SSO with a fake IdP incl. domain
+  and unverified-email checks and enforcement, email/SMS channels, maintenance suppression, rotation and overrides,
+  escalation order with SMS, ack/snooze, severity gate, tenancy); web lint, typecheck, unit tests, production build OK;
+  real stack: migration 0005, 2FA enable via QR + sign-in with a recovery code, settings/on-call/maintenance/alert
+  snooze/rules paging/team pages, no console errors, 390 px OK. SSO was tested against a simulated provider only.
 - 0.4: API 75 passed (adds company edition 3, overview/containers 1 with tenancy isolation); web lint, typecheck,
   unit tests, production build OK; real stack in company mode: `/` → sign-in, `/signup` invitation-only, billing 404,
   overview and containers with live agent data, dark/light, 390 px without horizontal scroll, no console errors.
@@ -64,7 +73,7 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 ## Known limitations (post-MVP)
 - Live tail is polling: new lines appear after ~10–15 s (agent upload interval + 3 s UI poll).
 - Log de-duplication window assumes < ~20k lines per container in 6 s.
-- No MFA/SSO, no SMS channel. Log sources: Docker containers, Windows event logs and OTLP logs (no plain log files yet).
+- SSO is OIDC only (no SAML/SCIM); SMS only through Twilio; no voice calls or mobile push app. Log sources: Docker containers, Windows event logs and OTLP logs (no plain log files yet).
 - Spans, logs and metrics are stored in Postgres, fine for tens of millions of spans/week; move to ClickHouse beyond that.
 - Uptime checks run from one location (the CloudGuard server); no multi-region confirmation yet.
 - WhatsApp needs a Meta Business account and an approved template for business-initiated messages.

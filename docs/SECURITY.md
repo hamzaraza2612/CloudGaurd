@@ -13,3 +13,6 @@
 - Stripe webhooks: HMAC signature, 300 s tolerance, idempotent by event id.
 - Keep `.env` at mode 600; never commit it. Rotate `CG_SECRET_KEY` by redeploying (invalidates sessions).
 - Report issues privately to the maintainers.
+
+## Two-factor authentication and SSO
+TOTP 2FA with recovery codes, an organization-wide 2FA requirement, and OIDC single sign-on: see [SSO_2FA.md](SSO_2FA.md).

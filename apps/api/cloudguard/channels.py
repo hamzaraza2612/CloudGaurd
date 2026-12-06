@@ -1,4 +1,4 @@
-"""Alert delivery to Slack, Telegram, WhatsApp (Meta Cloud API) and signed webhooks."""
+"""Alert delivery to email, SMS (Twilio), Slack, Telegram, WhatsApp (Meta Cloud API) and signed webhooks."""
 
 import hashlib
 import hmac
@@ -10,7 +10,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import netsafe
+from . import emailer, netsafe
 from .config import get_settings
 from .crypto import decrypt_json
 from .db import utcnow
@@ -18,8 +18,8 @@ from .models import Alert, AlertEvent, NotificationChannel, Organization, Server
 
 log = logging.getLogger("cloudguard.channels")
 SEV_RANK = {"info": 0, "warning": 1, "critical": 2}
-KINDS = ("slack", "telegram", "webhook", "whatsapp")
-SECRET_FIELDS = {"slack": ("url",), "telegram": ("bot_token",), "webhook": ("url", "secret"), "whatsapp": ("access_token",)}
+KINDS = ("email", "sms", "slack", "telegram", "webhook", "whatsapp")
+SECRET_FIELDS = {"slack": ("url",), "telegram": ("bot_token",), "webhook": ("url", "secret"), "whatsapp": ("access_token",), "sms": ("auth_token",)}
 TIMEOUT = httpx.Timeout(8.0, connect=5.0)
 
 
@@ -62,9 +62,42 @@ def _post(url: str, *, check: bool = True, **kw) -> httpx.Response:
     return r
 
 
+def split_list(v) -> list[str]:
+    return [t.strip() for t in str(v or "").replace(";", ",").split(",") if t.strip()]
+
+
+def send_email(to: list[str], subject: str, body: str) -> None:
+    if not emailer.email_configured():
+        raise DeliveryError("email is not configured on this server (set CG_SMTP_HOST and related settings)")
+    failed = [addr for addr in to if not emailer.send(addr, subject, body)]
+    if failed:
+        raise DeliveryError(f"SMTP refused or failed for {len(failed)} of {len(to)} recipients")
+
+
+def send_sms(cfg: dict, to: str, text: str) -> None:
+    """Twilio Programmable Messaging. Other SMS gateways can be reached with a signed webhook channel."""
+    sid = cfg["account_sid"]
+    try:
+        r = httpx.post(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json", timeout=TIMEOUT, auth=(sid, cfg["auth_token"]),
+                       data={"From": cfg["from_number"], "To": to, "Body": text[:600]})
+    except httpx.HTTPError as exc:
+        raise DeliveryError(f"{type(exc).__name__}: {exc}"[:300]) from exc
+    if r.status_code >= 300:
+        try:
+            msg = r.json().get("message", "")
+        except ValueError:
+            msg = r.text[:200]
+        raise DeliveryError(f"SMS provider answered HTTP {r.status_code}: {msg}"[:300])
+
+
 def send(kind: str, cfg: dict, event: str, payload: dict) -> None:
     text = _text(event, payload)
-    if kind == "slack":
+    if kind == "email":
+        send_email(split_list(cfg["to"]), text.split("\n", 1)[0], text + "\n\nYou receive this because this address is on a CloudGuard alert channel.")
+    elif kind == "sms":
+        for to in split_list(cfg["to"]):
+            send_sms(cfg, to, text)
+    elif kind == "slack":
         # Slack, Mattermost and Google Chat incoming webhooks accept {"text": ...}
         _post(cfg["url"], json={"text": text})
     elif kind == "telegram":

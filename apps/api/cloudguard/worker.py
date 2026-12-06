@@ -25,6 +25,7 @@ def job(name: str):
 app.conf.beat_schedule = {
     "uptime-checks": {"task": "cloudguard.job", "schedule": 20.0, "args": ("uptime_checks",), "options": {"expires": 18}},
     "alert-eval": {"task": "cloudguard.job", "schedule": 60.0, "args": ("alert_eval",)},
+    "escalations": {"task": "cloudguard.job", "schedule": 30.0, "args": ("escalations",), "options": {"expires": 28}},
     "stale-status": {"task": "cloudguard.job", "schedule": 300.0, "args": ("stale_status",)},
     # retention runs hourly so a missed run is caught quickly; API enforces expiry regardless
     "log-retention": {"task": "cloudguard.job", "schedule": crontab(minute=5), "args": ("log_retention",)},

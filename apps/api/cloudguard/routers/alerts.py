@@ -1,15 +1,18 @@
 import uuid
+from datetime import timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from .. import audit, incidents, ratelimit
+from pydantic import Field
+
+from .. import audit, incidents, oncall, ratelimit
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
-from ..models import Alert, AlertEvent, AlertRule, IncidentAnalysis, Notification, Server, Slo, User
-from ..schemas import PERCENT_METRICS, THRESHOLD_METRICS, AlertRuleIn, AlertRulePatch
+from ..models import Alert, AlertEvent, AlertRule, EscalationPolicy, IncidentAnalysis, Notification, Server, Slo, User
+from ..schemas import PERCENT_METRICS, THRESHOLD_METRICS, AlertRuleIn, AlertRulePatch, Strict
 
 router = APIRouter(prefix="/api/v1", tags=["alerts"])
 
@@ -23,6 +26,8 @@ def alert_out(a: Alert, server_name: str | None = None, users: dict | None = Non
         "state": a.state, "title": a.title, "value": a.value, "threshold": a.threshold, "triggered_at": a.triggered_at,
         "acknowledged_at": a.acknowledged_at, "acknowledged_by": users.get(a.acknowledged_by), "resolved_at": a.resolved_at,
         "resolved_by": users.get(a.resolved_by), "resolve_reason": a.resolve_reason,
+        "snoozed_until": a.snoozed_until, "suppressed": a.suppressed, "next_escalation_at": a.next_escalation_at,
+        "escalation_policy_id": str(a.escalation_policy_id) if a.escalation_policy_id else None,
     }
 
 
@@ -106,6 +111,7 @@ def acknowledge(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(req
     if a.state != "triggered":
         raise HTTPException(status_code=409, detail=f"Alert is already {a.state}")
     a.state, a.acknowledged_at, a.acknowledged_by = "acknowledged", utcnow(), ctx.user.id
+    oncall.stop(a)
     db.add(AlertEvent(organization_id=ctx.org_id, alert_id=a.id, event="acknowledged", actor_user_id=ctx.user.id))
     audit.record(db, "alert.acknowledged", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert", resource_id=a.id)
     db.commit()
@@ -118,15 +124,43 @@ def resolve(alert_id: uuid.UUID, request: Request, ctx: OrgCtx = Depends(require
     if a.state == "resolved":
         raise HTTPException(status_code=409, detail="Alert is already resolved")
     a.state, a.resolved_at, a.resolved_by, a.resolve_reason = "resolved", utcnow(), ctx.user.id, "manual"
+    oncall.stop(a)
     db.add(AlertEvent(organization_id=ctx.org_id, alert_id=a.id, event="resolved", actor_user_id=ctx.user.id))
     audit.record(db, "alert.resolved", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert", resource_id=a.id)
     db.commit()
     return alert_out(a, users=_users(db, [a.acknowledged_by, a.resolved_by]))
 
 
+class SnoozeIn(Strict):
+    minutes: int = Field(ge=0, le=7 * 24 * 60)  # 0 = wake up now
+
+
+@router.post("/alerts/{alert_id}/snooze")
+def snooze(alert_id: uuid.UUID, body: SnoozeIn, request: Request, ctx: OrgCtx = Depends(require("operator")), db: Session = Depends(get_db)):
+    """Pause paging for this alert without acknowledging it."""
+    a = _get_alert(db, ctx, alert_id, lock=True)
+    if a.state == "resolved":
+        raise HTTPException(status_code=409, detail="Alert is already resolved")
+    now = utcnow()
+    a.snoozed_until = now + timedelta(minutes=body.minutes) if body.minutes else None
+    if a.next_escalation_at and a.snoozed_until and a.next_escalation_at < a.snoozed_until:
+        a.next_escalation_at = a.snoozed_until
+    db.add(AlertEvent(organization_id=ctx.org_id, alert_id=a.id, event="snoozed" if body.minutes else "unsnoozed", actor_user_id=ctx.user.id,
+                      data={"minutes": body.minutes} if body.minutes else None))
+    audit.record(db, "alert.snoozed", request=request, org_id=ctx.org_id, actor_id=ctx.user.id, resource_type="alert", resource_id=a.id, meta={"minutes": body.minutes})
+    db.commit()
+    return alert_out(a, users=_users(db, [a.acknowledged_by, a.resolved_by]))
+
+
+def _check_policy(db: Session, ctx: OrgCtx, policy_id) -> None:
+    if policy_id and db.scalar(select(EscalationPolicy.id).where(EscalationPolicy.id == policy_id, EscalationPolicy.organization_id == ctx.org_id)) is None:
+        raise HTTPException(status_code=422, detail="Unknown escalation policy")
+
+
 def rule_out(r: AlertRule) -> dict:
     return {"id": str(r.id), "name": r.name, "metric": r.metric, "threshold": r.threshold, "duration_seconds": r.duration_seconds, "severity": r.severity,
-            "server_id": str(r.server_id) if r.server_id else None, "service": r.service, "params": r.params, "enabled": r.enabled, "notify_email": r.notify_email, "created_at": r.created_at}
+            "server_id": str(r.server_id) if r.server_id else None, "service": r.service, "params": r.params, "enabled": r.enabled, "notify_email": r.notify_email,
+            "escalation_policy_id": str(r.escalation_policy_id) if r.escalation_policy_id else None, "created_at": r.created_at}
 
 
 @router.get("/alert-rules")
@@ -140,6 +174,7 @@ def create_rule(body: AlertRuleIn, request: Request, ctx: OrgCtx = Depends(requi
     _check_params(db, ctx, body.metric, body.params)
     if body.server_id:
         get_server(db, ctx, body.server_id)
+    _check_policy(db, ctx, body.escalation_policy_id)
     count = db.scalar(select(func.count()).select_from(AlertRule).where(AlertRule.organization_id == ctx.org_id))
     if count >= 200:
         raise HTTPException(status_code=400, detail="Too many alert rules")
@@ -179,6 +214,8 @@ def patch_rule(rule_id: uuid.UUID, body: AlertRulePatch, request: Request, ctx: 
     if "params" in body.model_fields_set:
         _check_params(db, ctx, r.metric, body.params)
     changes = body.model_dump(exclude_unset=True, mode="json")
+    if changes.get("escalation_policy_id"):
+        _check_policy(db, ctx, changes["escalation_policy_id"])
     if "threshold" in changes:
         _check_threshold(r.metric, changes["threshold"])
     for k, v in changes.items():

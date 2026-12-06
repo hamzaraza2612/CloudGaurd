@@ -19,7 +19,8 @@ def company(monkeypatch):
 def test_first_account_sets_up_the_install(company, monkeypatch):
     c = new_client()
     monkeypatch.setattr(auth_router, "_user_count", lambda db: 0)
-    assert c.get("/api/v1/setup").json() == {"edition": "company", "needs_setup": True}
+    st = c.get("/api/v1/setup").json()
+    assert st["edition"] == "company" and st["needs_setup"] is True
     r = c.post("/api/v1/auth/register", json={"email": f"o{uuid.uuid4().hex[:6]}@corp.example", "password": "correct horse battery", "name": "Owner"})
     assert r.status_code == 422  # company name needed on the first run
     r = c.post("/api/v1/auth/register", json={"email": f"o{uuid.uuid4().hex[:6]}@corp.example", "password": "correct horse battery",
@@ -35,7 +36,7 @@ def test_signup_closed_without_invitation_and_invites_work(company):
     get_settings().edition = "saas"
     owner = signup(c=owner)  # an existing install
     get_settings().edition = "company"
-    assert owner.get("/api/v1/setup").json() == {"edition": "company", "needs_setup": False}
+    assert owner.get("/api/v1/setup").json()["needs_setup"] is False
     r = new_client().post("/api/v1/auth/register", json={"email": "x@corp.example", "password": "correct horse battery", "organization_name": "Other"})
     assert r.status_code == 403 and "invitation" in r.json()["detail"]
     assert owner.post("/api/v1/organizations", json={"name": "Second"}).status_code == 403

@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from .config import get_settings
 from .deps import require_platform_admin
 from .logging_setup import request_id_var, setup_logging
-from .routers import agent, alerts, apm, auth, billing, logs, monitoring, observe, orgs, overview, platform, servers
+from .routers import agent, alerts, apm, auth, billing, logs, monitoring, observe, oncall, orgs, overview, platform, servers
 
 setup_logging()
 log = logging.getLogger("cloudguard.api")
@@ -74,7 +74,7 @@ def create_app() -> FastAPI:
         errors = [{"loc": [str(x) for x in e.get("loc", [])], "msg": e.get("msg")} for e in exc.errors()][:20]
         return JSONResponse({"detail": "Invalid request", "errors": errors}, status_code=422)
 
-    for r in (platform, auth, orgs, servers, agent, logs, alerts, billing, monitoring, apm, observe, overview):
+    for r in (platform, auth, orgs, servers, agent, logs, alerts, billing, monitoring, apm, observe, overview, oncall):
         app.include_router(r.router)
 
     @app.get("/api/v1/internal/metrics", tags=["platform"])

@@ -26,6 +26,8 @@ key derived from `CG_SECRET_KEY`) and masked in the UI. **Send test** checks del
 | Slack | Incoming webhook URL |
 | Telegram | Bot token from @BotFather, and the chat/group id the bot is in |
 | WhatsApp | Meta WhatsApp Business **Cloud API**: access token, phone number id, recipient numbers (`+92…`, comma separated). For recipients who have not messaged your number in the last 24 h, Meta only delivers **approved templates**: create one with a single body parameter and set its name and language. |
+| Email | One or more addresses (comma separated). Uses the server's SMTP settings (`CG_SMTP_HOST`, `CG_SMTP_PORT`, `CG_SMTP_USER`, `CG_SMTP_PASSWORD`, `CG_SMTP_FROM` in `.env`). |
+| SMS | A **Twilio** account: Account SID (`AC…`), auth token, a Twilio phone number as sender, and recipient numbers in `+92…` format. |
 | Webhook | Any HTTPS URL. JSON body; header `x-cloudguard-signature: sha256=<hex HMAC of body with the signing secret>`. The secret is generated and shown once if you leave it empty. |
 
 Delivery happens after the alert is committed; a failing channel never blocks alerting or other channels.
@@ -48,6 +50,41 @@ Business number (it is sent as `Authorization: Bearer <token>` to `graph.faceboo
 
 In CloudGuard: **Alert channels → Add → WhatsApp**, paste the token and phone number id, add recipients as `+923001234567`
 (comma separated), then press **Send test**. The token is stored encrypted and shown masked afterwards.
+
+### SMS with Twilio (step by step)
+1. Sign up at twilio.com, verify your own number and add credit (trial accounts can only text verified numbers).
+2. **Phone Numbers → Buy a number** with SMS capability. That number is the sender ("From").
+3. On the Console home page copy the **Account SID** and **Auth token**.
+4. In CloudGuard: **Alert channels → Add channel → SMS**, paste them, add recipients, **Send test**.
+5. Pakistan and some other countries need a registered sender ID or a number from an allowed country: check Twilio's
+   country page if the test says the message was blocked.
+
+The first enabled SMS channel is also used to text people paged by an escalation policy (their number is set in
+**Profile & security → Mobile number**). Other SMS gateways can be used through a signed webhook.
+
+## Maintenance windows (Alerting → Maintenance)
+Start one before planned work (now for 30 min – 8 h, or scheduled with a start and end, up to 30 days). It covers
+everything, one host, one uptime check or one APM service. While it is active alerts are **still recorded** (marked
+"muted by maintenance window") but no channel is notified and nobody is paged. If an alert is still open when the window
+ends, escalation starts then. **End now** finishes it early. Operators and above can create windows.
+
+## Snooze
+On an open alert, **Snooze** (30 min – 24 h) pauses paging for that one alert; it resumes automatically if the alert is
+still open. **Cancel snooze** resumes it at once. Acknowledging stops paging for good.
+
+## On-call and escalation (Alerting → On-call)
+**Schedules** rotate the pager between people daily or weekly at a handoff time in the schedule's time zone (DST-safe).
+Add **overrides** for holidays or swaps. "On call now" shows who holds the pager.
+
+An **escalation policy** is a list of steps. Each step waits a number of minutes and then pages its targets: a person,
+whoever is on call in a schedule, or an alert channel. Paging stops as soon as someone **acknowledges** or the alert
+resolves. The whole list can repeat up to 10 times. Each policy has a minimum severity (default critical), and one policy can
+be the **default** for all rules; **Alert rules → Paging** chooses another per rule.
+
+People are paged in the app, by **email** (needs SMTP) and by **SMS** (needs a mobile number in their profile and an SMS
+channel). Every page is listed in the alert's history with who was reached and anything that failed.
+
+Example: step 1 immediately → on call in "Primary"; step 2 after 10 min → team lead; step 3 after 20 min → #ops Slack.
 
 ## Public status page
 Uptime → *Public status page*: choose an address (`/status/<slug>`), title and description. It lists monitors marked

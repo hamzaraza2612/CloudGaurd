@@ -51,6 +51,12 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    phone: Mapped[str | None] = mapped_column(String(32))  # on-call SMS, international format
+    # two-factor authentication (TOTP). The secret is Fernet-encrypted; enabled once the first code is confirmed.
+    totp_secret_encrypted: Mapped[str | None] = mapped_column(Text)
+    totp_enabled_at: Mapped[datetime | None] = ts()
+    totp_last_counter: Mapped[int | None] = mapped_column(BigInteger)  # blocks replay of a code already used
+    recovery_codes: Mapped[list | None] = mapped_column(JSONB)  # sha256 hashes of unused one-time codes
     created_at: Mapped[datetime] = created()
 
 
@@ -60,6 +66,11 @@ class Organization(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     log_collection_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    require_2fa: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # OpenID Connect single sign-on: {issuer, client_id, client_secret, allowed_domains, default_role, auto_provision}
+    sso_config_encrypted: Mapped[str | None] = mapped_column(Text)
+    sso_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sso_enforced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)  # password sign-in only for owners
     created_at: Mapped[datetime] = created()
 
 
@@ -101,6 +112,7 @@ class UserSession(Base):
     revoked_at: Mapped[datetime | None] = ts()
     ip: Mapped[str | None] = mapped_column(String(64))
     user_agent: Mapped[str | None] = mapped_column(String(255))
+    auth_method: Mapped[str] = mapped_column(String(16), nullable=False, default="password")  # password|mfa|sso
 
 
 class _UserToken:
@@ -355,6 +367,7 @@ class AlertRule(Base):
     server_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     notify_email: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    escalation_policy_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("escalation_policies.id", ondelete="SET NULL"))
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = created()
 
@@ -386,6 +399,12 @@ class Alert(Base):
     resolved_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     resolve_reason: Mapped[str | None] = mapped_column(String(32))  # auto|manual
     last_value_at: Mapped[datetime | None] = ts()
+    snoozed_until: Mapped[datetime | None] = ts()  # escalation pauses until then
+    suppressed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)  # raised during a maintenance window
+    escalation_policy_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("escalation_policies.id", ondelete="SET NULL"))
+    escalation_step: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # next step to run
+    escalation_round: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_escalation_at: Mapped[datetime | None] = ts(index=True)
 
 
 class AlertEvent(Base):
@@ -814,3 +833,51 @@ class RumEvent(Base):
     browser: Mapped[str | None] = mapped_column(String(32))
     device: Mapped[str | None] = mapped_column(String(16))  # desktop|mobile|tablet
     trace_id: Mapped[str | None] = mapped_column(String(32))
+
+
+class MaintenanceWindow(Base):
+    """While active, alerts in scope are still recorded but nobody is notified or paged."""
+
+    __tablename__ = "maintenance_windows"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(500))
+    server_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("servers.id", ondelete="CASCADE"))  # null = everything
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("monitors.id", ondelete="CASCADE"))
+    service: Mapped[str | None] = mapped_column(String(120))
+    starts_at: Mapped[datetime] = ts(False)
+    ends_at: Mapped[datetime] = ts(False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = created()
+
+
+class OnCallSchedule(Base):
+    """A rotation of people. The person on call is derived from the anchor time, the rotation length and overrides."""
+
+    __tablename__ = "oncall_schedules"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    rotation: Mapped[str] = mapped_column(String(16), nullable=False, default="weekly")  # daily|weekly
+    handoff_time: Mapped[str] = mapped_column(String(5), nullable=False, default="09:00")  # local time
+    handoff_weekday: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # weekly: 0 = Monday
+    anchor_date: Mapped[date] = mapped_column(Date, nullable=False)  # first shift starts on/after this date
+    participants: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)  # ordered user ids
+    overrides: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)  # [{user_id, starts_at, ends_at}]
+    created_at: Mapped[datetime] = created()
+
+
+class EscalationPolicy(Base):
+    """Steps run in order until someone acknowledges: [{delay_minutes, targets: [{type: user|schedule|channel, id}]}]."""
+
+    __tablename__ = "escalation_policies"
+    id: Mapped[uuid.UUID] = uid()
+    organization_id: Mapped[uuid.UUID] = org_fk()
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    steps: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    repeat: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # extra rounds after the last step
+    min_severity: Mapped[str] = mapped_column(String(16), nullable=False, default="critical")
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = created()

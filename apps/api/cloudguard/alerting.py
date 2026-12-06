@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import channels, emailer, insights
+from . import channels, emailer, insights, oncall
 from .config import get_settings
 from .db import utcnow
 from .models import Alert, AlertEvent, AlertRule, Slo, Container, Monitor, OrganizationMember, Server, ServerMetric, ServiceInstance, ServiceSample, Span, User
@@ -59,8 +59,16 @@ def _trigger(db: Session, rule: AlertRule, key: str, title: str, server_id, valu
     except IntegrityError:  # concurrent evaluator already opened it
         return None
     db.add(AlertEvent(organization_id=a.organization_id, alert_id=a.id, event="triggered", data={"value": value}))
+    window = oncall.active_window(db, a)
+    if window is not None:
+        # still recorded and visible, but nobody is notified or paged during planned work
+        a.suppressed = True
+        db.add(AlertEvent(organization_id=a.organization_id, alert_id=a.id, event="suppressed",
+                          data={"maintenance": window.name, "until": window.ends_at.isoformat()}))
+        return a
     _notify(db, a, rule)
     channels.queue(db, a, "triggered")
+    oncall.start(db, a, rule)
     return a
 
 
@@ -68,8 +76,10 @@ def _auto_resolve(db: Session, key: str, value=None) -> None:
     a = _open(db, key)
     if a:
         a.state, a.resolved_at, a.resolve_reason = "resolved", utcnow(), "auto"
+        oncall.stop(a)
         db.add(AlertEvent(organization_id=a.organization_id, alert_id=a.id, event="resolved", data={"reason": "condition cleared", "value": value}))
-        channels.queue(db, a, "resolved")
+        if not a.suppressed:
+            channels.queue(db, a, "resolved")
 
 
 SERVER_METRICS = {"server_offline", "cpu_percent", "mem_percent", "disk_percent", "container_unhealthy", "service_down"}
