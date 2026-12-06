@@ -29,7 +29,7 @@ def connection_state(srv: Server) -> str:
 def server_out(srv: Server, latest: ServerMetric | None = None, containers: int | None = None, org: Organization | None = None) -> dict:
     d = {
         "id": str(srv.id), "name": srv.name, "hostname": srv.hostname, "os_name": srv.os_name, "os_version": srv.os_version,
-        "kernel": srv.kernel, "arch": srv.arch, "agent_version": srv.agent_version, "ip_addresses": srv.ip_addresses or [],
+        "kernel": srv.kernel, "arch": srv.arch, "agent_version": srv.agent_version, "agent_cpu_percent": srv.agent_cpu_percent, "agent_rss_bytes": srv.agent_rss_bytes, "ip_addresses": srv.ip_addresses or [],
         "status": srv.status, "connection": connection_state(srv), "last_seen_at": srv.last_seen_at, "last_metrics_at": srv.last_metrics_at,
         "docker_available": srv.docker_available, "docker_version": srv.docker_version, "docker_error": srv.docker_error,
         "log_collection_enabled": srv.log_collection_enabled, "collect_interval": srv.collect_interval, "created_at": srv.created_at,

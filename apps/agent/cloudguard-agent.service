@@ -27,6 +27,8 @@ RestrictSUIDSGID=true
 LockPersonality=true
 MemoryMax=256M
 CPUQuota=25%
+# give way to the applications on a busy host
+Nice=10
 
 [Install]
 WantedBy=multi-user.target

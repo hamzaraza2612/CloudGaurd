@@ -79,6 +79,8 @@ def heartbeat(body: HeartbeatIn, request: Request, ctx: AgentCtx = Depends(agent
     srv.last_seen_at = now
     if body.docker_available is not None:
         srv.docker_available, srv.docker_version, srv.docker_error = body.docker_available, body.docker_version, body.docker_error
+    if body.agent_cpu_percent is not None or body.agent_rss_bytes is not None:
+        srv.agent_cpu_percent, srv.agent_rss_bytes = body.agent_cpu_percent, body.agent_rss_bytes
     db.add(ServerHeartbeat(organization_id=srv.organization_id, server_id=srv.id, ts=now, agent_version=body.agent_version, queue_size=body.queue_size))
     db.commit()
     return {"ok": True, "server_time": now, "config": agent_config(db, srv)}

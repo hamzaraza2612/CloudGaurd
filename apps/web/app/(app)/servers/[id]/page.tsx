@@ -36,7 +36,7 @@ export default function ServerDetail() {
       <PageHeader
         crumbs={[{ href: "/servers", label: "Servers" }, { label: s.name }]}
         title={<span className="flex flex-wrap items-center gap-3">{s.name} <Status value={s.connection} /><Pill>{PLATFORM[s.platform] || s.platform}</Pill></span>}
-        subtitle={`${s.hostname || "unknown host"} · last heartbeat ${ago(s.last_seen_at)} · agent ${s.agent_version || "—"}`}
+        subtitle={`${s.hostname || "unknown host"} · last heartbeat ${ago(s.last_seen_at)} · agent ${s.agent_version || "—"}${s.agent_cpu_percent != null ? ` (uses ${s.agent_cpu_percent.toFixed(1)}% CPU, ${bytes(s.agent_rss_bytes)})` : ""}`}
         actions={<>
           <LinkButton href={`/servers/${id}/containers`}>{k8s ? "Pods" : s.platform === "windows" ? "Event log sources" : "Containers"}{s.docker_available ? ` (${s.container_count})` : ""}</LinkButton>
           {can("admin") && s.status !== "revoked" && <>

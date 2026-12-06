@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db, utcnow
 from ..deps import OrgCtx, org_ctx
-from ..models import Alert, Container, ContainerEvent, ContainerStat, Deployment, Server, ServerMetric
+from ..models import (Alert, Container, ContainerEvent, ContainerStat, Deployment, EscalationPolicy, Invitation, Monitor, NotificationChannel,
+                      OrganizationMember, Server, ServerMetric, Span)
 from .servers import connection_state
 
 router = APIRouter(prefix="/api/v1", tags=["overview"])
@@ -192,3 +193,29 @@ def all_containers(
               "server": sname, "server_id": str(c.server_id), "restart_count": c.restart_count, "exit_code": c.exit_code, "started_at": c.started_at,
               "log_supported": c.log_supported, **_stat_out(stats.get(c.id))} for c, sname in rows]
     return {"items": items, "total": len(items)}
+
+
+# ------------------------------------------------------------------ getting started
+@router.get("/onboarding")
+def onboarding(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """A short, ordered checklist of the set-up most teams need, with what is already done."""
+    org = ctx.org_id
+
+    def has(model, *where) -> bool:
+        return db.scalar(select(model.id).where(model.organization_id == org, *where).limit(1)) is not None
+
+    team = (db.scalar(select(func.count()).select_from(OrganizationMember).where(OrganizationMember.organization_id == org)) or 0) > 1 \
+        or has(Invitation, Invitation.accepted_at.is_(None), Invitation.revoked_at.is_(None), Invitation.expires_at > utcnow())
+    steps = [
+        ("host", "Install the agent on a server", "One command; metrics, Docker containers and logs appear within a minute.", "/servers/new", "admin",
+         has(Server, Server.last_seen_at.is_not(None), Server.status != "deleted")),
+        ("channel", "Choose where alerts go", "Email, Slack, Telegram, WhatsApp, SMS or a webhook.", "/channels", "admin",
+         has(NotificationChannel, NotificationChannel.enabled.is_(True))),
+        ("uptime", "Watch your website", "Get told when a URL or port stops answering or its certificate is about to expire.", "/uptime", "operator", has(Monitor)),
+        ("team", "Invite your team", "Give people viewer, operator or admin access.", "/team", "admin", team),
+        ("oncall", "Decide who gets woken up", "An escalation policy pages the person on call and moves on if nobody answers.", "/oncall", "admin", has(EscalationPolicy)),
+        ("apm", "Connect an application (optional)", "Traces, errors and slow requests from any OpenTelemetry app.", "/apm/setup", "admin", has(Span)),
+        ("mfa", "Protect your account with 2FA", "A code from your phone at sign-in.", "/profile", "viewer", ctx.user.totp_enabled_at is not None),
+    ]
+    items = [{"id": i, "title": t, "detail": d, "href": h, "role": r, "done": bool(done)} for i, t, d, h, r, done in steps]
+    return {"steps": items, "done": sum(1 for x in items if x["done"]), "total": len(items)}

@@ -161,3 +161,82 @@ def test_metrics_sample_shape():
     s = m.sample()
     assert {"ts", "mem_total", "load1", "uptime_seconds", "disks", "interfaces"} <= set(s)
     assert 0 <= s["mem_percent"] <= 100
+
+
+def test_rate_limited_chunk_is_kept_for_retry(tmp_path):
+    d = FakeDocker()
+    now = ag.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+    d.lines = [(f"{now}.000000001Z", "stdout", "hi")]
+    col = _collector(tmp_path, d)
+    col.collect(C, 7)
+
+    class Limited(FakeApi):
+        def call(self, method, path, body=None, raw=None, timeout=30):
+            raise ag.ApiError(429, "Too many requests. Please wait and try again.")
+
+    try:
+        col.upload(Limited(), lambda: None)
+    except ag.ApiError:
+        pass
+    assert len(col.pending()) == 1  # request rate limit: retried later
+    col.upload(FakeApi(429), lambda: None)
+    assert col.pending() == []  # daily volume limit: dropped
+
+
+def test_log_interval_scales_with_containers():
+    a = ag.Agent.__new__(ag.Agent)
+    a.containers = [{"state": "running"}] * 20
+    assert a.log_interval() == 10
+    a.containers = [{"state": "running"}] * 150
+    assert a.log_interval() == 30
+    a.containers = [{"state": "running"}] * 1000
+    assert a.log_interval() == 60
+
+
+def test_api_reuses_one_connection_and_survives_server_close():
+    import http.server
+    import threading
+
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length", 0))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            seen.append((self.client_address[1], self.path, self.headers.get("authorization")))
+            status = 422 if body.get("bad") else 200
+            out = json.dumps({"detail": "nope"} if status == 422 else {"ok": True}).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            if self.path == "/bye":
+                self.close_connection = True  # server ends the keep-alive connection after this response
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+        api = ag.Api(f"http://127.0.0.1:{srv.server_address[1]}", "cga_x")
+        for _ in range(5):
+            assert api.call("POST", "/api/v1/agent/heartbeat", {"a": 1}) == {"ok": True}
+        assert api.connections == 1 and len({p for p, _, _ in seen}) == 1
+        assert seen[0][1] == "/api/v1/agent/heartbeat" and seen[0][2] == "Bearer cga_x"
+        try:
+            api.call("POST", "/x", {"bad": True})
+            raise AssertionError("expected ApiError")
+        except ag.ApiError as e:
+            assert e.status == 422 and e.detail == "nope"
+        api.call("POST", "/bye", {})  # server closes the connection without telling the client first
+        import time as _t
+        _t.sleep(0.2)
+        assert api.call("POST", "/y", {}) == {"ok": True}
+        assert api.connections == 2
+    finally:
+        srv.shutdown()

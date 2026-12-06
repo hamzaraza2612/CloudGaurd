@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
 STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
 DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
@@ -71,24 +71,53 @@ def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
+_TS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z")
+_DAY_EPOCH: dict[tuple[int, int, int], int] = {}
+
+
 def parse_ts(s: str) -> tuple[int, int] | None:
-    """RFC3339Nano 'YYYY-MM-DDTHH:MM:SS[.fffffffff]Z' -> (unix seconds, nanoseconds)."""
-    try:
-        if not s.endswith("Z"):
-            return None
-        base, _, frac = s[:-1].partition(".")
-        dt = datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
-        return int(dt.timestamp()), int((frac + "000000000")[:9]) if frac else 0
-    except ValueError:
+    """RFC3339Nano 'YYYY-MM-DDTHH:MM:SS[.fffffffff]Z' -> (unix seconds, nanoseconds). Hot path: one call per log line."""
+    m = _TS_RE.fullmatch(s)
+    if m is None:
         return None
+    y, mo, d, hh, mi, ss, frac = m.groups()
+    key = (int(y), int(mo), int(d))
+    base = _DAY_EPOCH.get(key)
+    if base is None:
+        try:
+            base = int(datetime(*key, tzinfo=UTC).timestamp())
+        except ValueError:
+            return None
+        if len(_DAY_EPOCH) > 64:
+            _DAY_EPOCH.clear()
+        _DAY_EPOCH[key] = base
+    h, mi_, sec = int(hh), int(mi), int(ss)
+    if h > 23 or mi_ > 59 or sec > 60:
+        return None
+    return base + h * 3600 + mi_ * 60 + sec, int((frac + "00000000")[:9]) if frac else 0
+
+
+_SEC_CACHE: dict[int, tuple[str, str]] = {}
+
+
+def _sec(t0: int) -> tuple[str, str]:
+    """(date, 'YYYY-MM-DDTHH:MM:SS') for a unix second, cached: log lines arrive many per second."""
+    v = _SEC_CACHE.get(t0)
+    if v is None:
+        dt = datetime.fromtimestamp(t0, UTC)
+        v = (dt.date().isoformat(), dt.strftime("%Y-%m-%dT%H:%M:%S"))
+        if len(_SEC_CACHE) > 4096:
+            _SEC_CACHE.clear()
+        _SEC_CACHE[t0] = v
+    return v
 
 
 def ts_date(t: tuple[int, int]) -> str:
-    return datetime.fromtimestamp(t[0], UTC).date().isoformat()
+    return _sec(t[0])[0]
 
 
 def ts_iso(t: tuple[int, int]) -> str:
-    return datetime.fromtimestamp(t[0], UTC).strftime("%Y-%m-%dT%H:%M:%S") + f".{t[1]:09d}Z"
+    return f"{_sec(t[0])[1]}.{t[1]:09d}Z"
 
 
 class Backoff:
@@ -115,15 +144,52 @@ class ApiError(Exception):
 
 
 class Api:
+    """HTTPS client that keeps one connection open between calls (no TLS handshake per request).
+
+    Honours HTTPS_PROXY/HTTP_PROXY/NO_PROXY like urllib: HTTPS goes through the proxy with CONNECT.
+    """
+
     def __init__(self, url: str, credential: str | None = None, ca_file: str | None = None):
         self.url = url.rstrip("/")
         self.credential = credential
         self.ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
-        if self.url.startswith("http://"):
+        u = urllib.parse.urlsplit(self.url)
+        self.https = u.scheme == "https"
+        self.host, self.port, self.prefix = u.hostname or "", u.port or (443 if self.https else 80), u.path.rstrip("/")
+        self.proxy = None
+        proxy = urllib.request.getproxies().get(u.scheme)
+        if proxy and not urllib.request.proxy_bypass(self.host):
+            self.proxy = urllib.parse.urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+        self.conn: http.client.HTTPConnection | None = None
+        self.requests = self.connections = 0
+        if not self.https:
             log.warning("API URL is not HTTPS; use only for local testing")
 
+    def _connect(self, timeout: float) -> http.client.HTTPConnection:
+        if self.proxy is not None and self.https:
+            p = self.proxy
+            c: http.client.HTTPConnection = http.client.HTTPSConnection(p.hostname, p.port or 80, timeout=timeout, context=self.ctx)
+            hdrs = {}
+            if p.username:
+                cred = f"{urllib.parse.unquote(p.username)}:{urllib.parse.unquote(p.password or '')}"
+                hdrs["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+            c.set_tunnel(self.host, self.port, headers=hdrs)
+        elif self.proxy is not None:
+            c = http.client.HTTPConnection(self.proxy.hostname, self.proxy.port or 80, timeout=timeout)
+        elif self.https:
+            c = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.ctx)
+        else:
+            c = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        self.connections += 1
+        return c
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
     def call(self, method: str, path: str, body=None, raw: bytes | None = None, timeout: float = 30) -> dict:
-        headers = {"user-agent": f"cloudguard-agent/{VERSION}"}
+        headers = {"user-agent": f"cloudguard-agent/{VERSION}", "host": self.host if self.port in (80, 443) else f"{self.host}:{self.port}"}
         data = None
         if raw is not None:
             data, headers["content-type"] = raw, "application/gzip"
@@ -131,17 +197,39 @@ class Api:
             data, headers["content-type"] = json.dumps(body, default=str).encode(), "application/json"
         if self.credential:
             headers["authorization"] = f"Bearer {self.credential}"
-        req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout, context=self.ctx if self.url.startswith("https") else None) as r:
-                out = r.read()
-                return json.loads(out) if out else {}
-        except urllib.error.HTTPError as e:
+        target = self.prefix + path
+        if self.proxy is not None and not self.https:
+            target = self.url + path  # plain HTTP through a proxy uses the absolute URL
+        for attempt in (0, 1):
+            reused = self.conn is not None
+            if self.conn is None:
+                self.conn = self._connect(timeout)
+            self.conn.timeout = timeout
+            if self.conn.sock is not None:
+                self.conn.sock.settimeout(timeout)
             try:
-                detail = json.loads(e.read()).get("detail", "")
-            except Exception:
-                detail = ""
-            raise ApiError(e.code, str(detail)[:300]) from None
+                self.conn.request(method, target, body=data, headers=headers)
+                r = self.conn.getresponse()
+                out = r.read()
+            except (http.client.HTTPException, OSError) as e:
+                self.close()
+                if reused and attempt == 0 and not isinstance(e, TimeoutError):
+                    continue  # the server closed an idle keep-alive connection: retry once on a new one
+                raise
+            except BaseException:
+                self.close()
+                raise
+            self.requests += 1
+            if r.will_close:
+                self.close()
+            if r.status >= 400:
+                try:
+                    detail = json.loads(out).get("detail", "")
+                except Exception:
+                    detail = ""
+                raise ApiError(r.status, str(detail)[:300])
+            return json.loads(out) if out else {}
+        raise OSError("unreachable")
 
 
 # ---------------------------------------------------------------- Docker (unix socket)
@@ -647,9 +735,9 @@ class LogCollector:
                     if len(msg) > MAX_LINE:
                         msg = msg[:MAX_LINE] + " [truncated by cloudguard]"
                     msg = msg.replace("\r", "")
-                    day = ts_date(t)
+                    day, hms = _sec(t[0])
                     g = groups.setdefault(day, [[], t, t, 0])
-                    line = f"{ts_iso(t)} {stream} {msg}"
+                    line = f"{hms}.{t[1]:09d}Z {stream} {msg}"
                     g[0].append(line)
                     g[1], g[2] = min(g[1], t), max(g[2], t)
                     g[3] += len(line) + 1
@@ -689,6 +777,8 @@ class LogCollector:
                 self._drop(path)
                 sent += 1
             except ApiError as e:
+                if e.status == 429 and e.detail.startswith("Too many requests"):
+                    raise  # request rate limit, not the daily quota: keep the chunk and retry after backoff
                 if e.status in (403, 410, 413, 422, 429, 400):
                     # disabled, expired, too large, unsupported, over quota or invalid: never retry this chunk
                     log.info("log chunk discarded", extra={"status": e.status, "detail": e.detail})
@@ -892,6 +982,7 @@ class Agent:
         self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs", "svc")}
         self.due = {"sample": 0.0, "hb": 0.0, "snap": 0.0, "logs": 5.0, "svc": 3.0}
         self.last_ok: str | None = None
+        self._usage_prev: tuple[float, float] | None = None
 
     def _apply_config(self, conf: dict) -> None:
         self.interval = max(10, min(300, int(conf.get("interval_seconds", self.interval))))
@@ -915,9 +1006,28 @@ class Agent:
             self.bo[name].fail()
             log.warning("network error", extra={"task": name, "error": type(e).__name__})
 
+    def own_usage(self) -> dict:
+        """The agent's own CPU (% of one core since the last heartbeat) and memory, shown on the host page."""
+        t, wall = os.times(), time.monotonic()
+        cpu = t.user + t.system
+        out: dict = {}
+        if self._usage_prev is not None and wall > self._usage_prev[1]:
+            out["agent_cpu_percent"] = round(100.0 * (cpu - self._usage_prev[0]) / (wall - self._usage_prev[1]), 2)
+        self._usage_prev = (cpu, wall)
+        try:
+            with open("/proc/self/status") as f:
+                for ln in f:
+                    if ln.startswith("VmRSS:"):
+                        out["agent_rss_bytes"] = int(ln.split()[1]) * 1024
+                        break
+        except OSError:
+            pass
+        return out
+
     def heartbeat(self) -> None:
         ok, ver, err = self.docker_state
-        r = self.api.call("POST", "/api/v1/agent/heartbeat", {**host_info(), "queue_size": len(self.queue), "docker_available": ok, "docker_version": ver, "docker_error": err})
+        r = self.api.call("POST", "/api/v1/agent/heartbeat", {**host_info(), "queue_size": len(self.queue), "docker_available": ok, "docker_version": ver,
+                                                             "docker_error": err, **self.own_usage()})
         self._apply_config(r.get("config", {}))
 
     def send_metrics(self) -> None:
@@ -945,6 +1055,12 @@ class Agent:
             return
         self.collector.collect(self.containers, self.retention)
         self.collector.upload(self.api, lambda: self.due.__setitem__("snap", 0))
+
+    def log_interval(self) -> float:
+        """10 s normally; on hosts with many containers read less often so each upload carries more lines
+        (about one chunk per container per cycle, kept under ~300 uploads a minute)."""
+        n = sum(1 for c in self.containers if c.get("state") == "running")
+        return float(min(60, max(10, n / 5)))
 
     def run(self) -> None:
         log.info("agent started", extra={"version": VERSION, "api": self.cfg["api_url"]})
@@ -974,7 +1090,7 @@ class Agent:
                 self.due["svc"] = now + max(30, self.interval)
             if now >= self.due["logs"]:
                 self._guard("logs", self.logs)
-                self.due["logs"] = now + 10
+                self.due["logs"] = now + self.log_interval()
             time.sleep(1)
 
 

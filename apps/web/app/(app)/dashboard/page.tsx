@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Activity, AlertTriangle, ArrowRight, Boxes, CheckCircle2, Cpu, Globe, MemoryStick, Network, Radar, Rocket, Server, Target, XCircle } from "lucide-react";
 import { fmtValue, TimeChart } from "@/components/Chart";
+import { GettingStarted } from "@/components/GettingStarted";
 import { useTimeRange } from "@/components/prefs";
 import { useSession } from "@/components/session";
 import { heat, Spark } from "@/components/Spark";
@@ -294,6 +295,7 @@ export default function Overview() {
         </div>
         {can("admin") && <LinkButton href="/servers/new">+ Add host</LinkButton>}
       </div>
+      <GettingStarted />
       {s.hosts === 0 ? (
         <>
           <Empty title="Add your first host" action={can("admin") ? <LinkButton href="/servers/new">Add a host</LinkButton> : undefined}>

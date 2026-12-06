@@ -46,7 +46,20 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 - 2FA (TOTP + recovery codes, org-wide requirement), OIDC single sign-on, email and SMS (Twilio) channels, maintenance
   windows and snooze, on-call schedules and escalation policies. Docs: docs/SSO_2FA.md, docs/MONITORING.md.
 
+## Added in 0.6
+- Agent 0.4: kept-alive HTTPS, faster log parsing, adaptive log interval, rate-limit-safe uploads, self-reported
+  overhead on the host page; load-tested to 150 containers / 1,500 log lines/s (5.9 % of a core, 34 MB, no loss).
+- Getting-started checklist on the overview (`GET /api/v1/onboarding`).
+
+## Branches
+- `main`: the product (SaaS edition and everything shared). New features land here first.
+- `techbey`: the company's own deployment. The production server tracks this branch; company-only changes go here,
+  and `main` is merged into it to take new features.
+
 ## Test results
+- 0.6: API 90 passed, agent 12 passed (keep-alive and reconnect, rate-limit retry, log interval), web lint, typecheck,
+  unit tests, production build OK; load test as above; checklist and agent overhead checked in the browser
+  (desktop + 390 px, no console errors, dismiss works).
 - 0.5: API 89 passed (adds 2FA/recovery codes/session revocation, org 2FA requirement, SSO with a fake IdP incl. domain
   and unverified-email checks and enforcement, email/SMS channels, maintenance suppression, rotation and overrides,
   escalation order with SMS, ack/snooze, severity gate, tenancy); web lint, typecheck, unit tests, production build OK;

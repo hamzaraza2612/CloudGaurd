@@ -107,6 +107,8 @@ class HeartbeatIn(AgentHost):
     docker_available: bool | None = None
     docker_version: str | None = Field(default=None, max_length=64)
     docker_error: str | None = Field(default=None, max_length=500)
+    agent_cpu_percent: float | None = Field(default=None, ge=0, le=10000)
+    agent_rss_bytes: int | None = Field(default=None, ge=0, le=1 << 40)
 
 
 class DiskIn(BaseModel):

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-12-06
+- **Lighter agent (0.4)**: keeps one HTTPS connection open (was a TLS handshake for every request), faster log
+  timestamp parsing, log reading spaced out on hosts with many containers. Under 60 containers at 600 log lines/s its
+  CPU went from 9.5 % to 4.4 % of one core; 150 containers at 1,500 lines/s: 5.9 %, 34 MB, no lines lost.
+- The agent no longer drops a log chunk when the server rate-limits it; it keeps it and retries.
+- The agent reports its own CPU and memory; the host page shows them. systemd unit runs it with `Nice=10`.
+- **Get set up** checklist on the overview: agent, alert channel, uptime check, team, on-call, APM, 2FA, with what is
+  done and a link to each step. It disappears when everything is done or when dismissed.
+- Migration 0006.
+
 ## 0.5.0 — 2026-12-06
 - **Two-factor authentication** (TOTP, any authenticator app) with QR setup, 10 one-time recovery codes, replay
   protection, and an organization switch to **require 2FA** for everyone.

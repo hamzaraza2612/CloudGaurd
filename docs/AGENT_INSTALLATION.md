@@ -25,6 +25,37 @@ platform is unreachable, with checkpoints so restarts neither lose nor duplicate
 Commands: `cloudguard-agent status`, `journalctl -u cloudguard-agent -f`. Revoking a server in the UI makes the
 agent stop (HTTP 401 → exit code 3, systemd will not loop on it).
 
+### How heavy is the agent?
+Measured with agent 0.4 on a 4-core VM, 5 minutes per run, every container writing 10 log lines a second:
+
+| Load | Agent CPU (of one core) | Agent memory |
+|---|---|---|
+| Idle host, 20 containers | ~0.4 % | 32 MB |
+| 60 containers, 600 log lines/s | 4.4 % (agent 0.3: 9.5 %) | 32 MB |
+| 150 containers, 1,500 log lines/s | 5.9 % | 34 MB |
+
+No line was lost or duplicated in these runs (each container numbered its lines; the stored logs had no gaps), and
+the agent was restarted three times during them. The host page shows the agent's own CPU and memory next to its
+version. systemd also caps it (`CPUQuota=25%`, `MemoryMax=256M`, `Nice=10`), so it gives way to your applications
+on a busy host.
+
+What makes it light: one kept-alive HTTPS connection instead of a TLS handshake per request, a fast timestamp
+parser, and on hosts with many containers logs are read less often (every `containers ÷ 5` seconds, 10–60 s) so each
+upload carries more lines. If the server answers "too many requests" the chunk is kept on disk and retried.
+
+### Updating the agent
+After updating the CloudGuard server, update each host's agent (keeps its enrollment):
+```bash
+sudo curl -fsSL https://<domain>/api/v1/agent/cloudguard-agent.py -o /opt/cloudguard-agent/cloudguard_agent.py
+```
+```bash
+sudo curl -fsSL https://<domain>/api/v1/agent/cloudguard-agent.service -o /etc/systemd/system/cloudguard-agent.service
+```
+```bash
+sudo systemctl daemon-reload && sudo systemctl restart cloudguard-agent
+```
+Add `--cacert <pem>` to curl if you use a private CA.
+
 Requirements: Python 3.8+, systemd, Linux. Docker log collection uses the Docker socket and the json-file or
 local logging driver.
 

@@ -145,6 +145,8 @@ class Server(Base):
     kernel: Mapped[str | None] = mapped_column(String(120))
     arch: Mapped[str | None] = mapped_column(String(32))
     agent_version: Mapped[str | None] = mapped_column(String(32))
+    agent_cpu_percent: Mapped[float | None] = mapped_column(Float)  # the agent's own CPU use, % of one core
+    agent_rss_bytes: Mapped[int | None] = mapped_column(BigInteger)  # the agent's own memory
     ip_addresses: Mapped[list | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")  # active|disabled|revoked|deleted
     last_seen_at: Mapped[datetime | None] = ts()

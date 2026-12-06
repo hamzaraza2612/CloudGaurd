@@ -36,6 +36,10 @@ def test_heartbeat_and_status(owner):
     assert cfg["log_collection_enabled"] is True and "interval_seconds" in cfg and "command" not in cfg
     srv = owner.get(f"/api/v1/servers/{sid}").json()
     assert srv["connection"] == "online" and srv["agent_version"] == "0.1.1"
+    assert srv["agent_cpu_percent"] is None
+    a.post("/api/v1/agent/heartbeat", headers=agent_headers(cred), json={"hostname": "h1", "agent_version": "0.4.0", "agent_cpu_percent": 0.8, "agent_rss_bytes": 31 << 20})
+    srv = owner.get(f"/api/v1/servers/{sid}").json()
+    assert srv["agent_cpu_percent"] == 0.8 and srv["agent_rss_bytes"] == 31 << 20
     assert a.post("/api/v1/agent/heartbeat", headers=agent_headers("cga_bad_creds"), json={"hostname": "h", "agent_version": "x"}).status_code == 401
 
 
@@ -216,3 +220,13 @@ def test_kubernetes_cluster_agent_payloads(owner):
     assert owner.get(f"/api/v1/servers/{sid}/container-stats").json()["items"][0]["cpu_percent"] == 10.0
     y = a.get("/api/v1/agent/kubernetes.yaml?cluster=prod-cluster").text
     assert "CLOUDGUARD_URL_HERE" not in y and "prod-cluster" in y and "CLOUDGUARD_TOKEN_HERE" in y and "nodes/proxy" in y  # only in the comment
+
+
+def test_onboarding_checklist_tracks_setup(owner):
+    r = owner.get("/api/v1/onboarding").json()
+    assert r["total"] == 7 and r["done"] == 0 and r["steps"][0]["id"] == "host"
+    sid, cred = enroll(owner)
+    new_client().post("/api/v1/agent/heartbeat", headers=agent_headers(cred), json={"hostname": "h", "agent_version": "0.4.0"})
+    assert owner.post("/api/v1/organizations/current/invitations", json={"email": "mate@example.com", "role": "viewer"}).status_code == 201
+    steps = {s["id"]: s["done"] for s in owner.get("/api/v1/onboarding").json()["steps"]}
+    assert steps["host"] and steps["team"] and not steps["uptime"] and not steps["mfa"]

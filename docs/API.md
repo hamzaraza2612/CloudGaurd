@@ -156,6 +156,7 @@ Base path `/api/v1`. Browser clients use the session cookie plus the `x-csrf-tok
 | POST | `/api/v1/organizations/current/transfer-ownership/{member_id}` | orgs |
 | POST | `/api/v1/organizations/{org_id}/switch` | orgs |
 | GET | `/api/v1/containers` | overview |
+| GET | `/api/v1/onboarding` | overview |
 | GET | `/api/v1/overview` | overview |
 | GET | `/api/v1/admin/jobs` | platform |
 | GET | `/api/v1/admin/organizations` | platform |
