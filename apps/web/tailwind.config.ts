@@ -20,7 +20,7 @@ export default {
         chart: { 1: "#4f8cff", 2: "#22c27a", 3: "#f5b25b", 4: "#c084fc", 5: "#ff7a80", 6: "#2dd4bf" },
       },
       fontFamily: {
-        sans: ["Inter", "ui-sans-serif", "system-ui", "-apple-system", "Segoe UI", "Roboto", "sans-serif"],
+        sans: ["Inter Variable", "Inter", "ui-sans-serif", "system-ui", "-apple-system", "Segoe UI", "Roboto", "sans-serif"],
         mono: ["JetBrains Mono", "ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"],
       },
     },

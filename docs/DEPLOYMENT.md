@@ -39,8 +39,12 @@ the old code cannot use, restore the pre-upgrade backup with `scripts/restore.sh
 - `GET /api/v1/internal/metrics` (request counters, platform-admin session required) is blocked at nginx; reach it on the internal network if you want to scrape it.
 - Platform admin page `/admin` shows orgs, servers, and the last result of every background job.
 
+## Edition
+Docker Compose runs the **company edition** by default (`CG_EDITION=company`): one company, no billing, invitation-only.
+See [COMPANY_EDITION.md](COMPANY_EDITION.md).
+
 ## Turning it into SaaS later
-Set `CG_BILLING_PROVIDER=stripe`, `CG_STRIPE_SECRET_KEY`, `CG_STRIPE_WEBHOOK_SECRET`, load prices and Stripe price
+Set `CG_EDITION=saas`, `CG_BILLING_PROVIDER=stripe`, `CG_STRIPE_SECRET_KEY`, `CG_STRIPE_WEBHOOK_SECRET`, load prices and Stripe price
 ids with `plans-sync`, point a Stripe webhook at `https://<domain>/api/v1/billing/webhook`, configure SMTP, and
 open public signup. Tenancy, plan limits, trials, and 402 enforcement are already built in. Use S3 storage
 (`CG_STORAGE_BACKEND=s3`) for scale.

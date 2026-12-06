@@ -7,6 +7,7 @@ OpenTelemetry APM (traces, slow queries, errors inbox), an **incident explainer*
 alerts to email, Slack, Telegram, WhatsApp and webhooks, team roles, and subscription plans.
 
 See [docs/MONITORING.md](docs/MONITORING.md) and [docs/APM.md](docs/APM.md) for the monitoring, APM and explainer features.
+Running it for your own company only (no subscription, invitation-only)? See [docs/COMPANY_EDITION.md](docs/COMPANY_EDITION.md).
 
 | Component | Tech | Path |
 |---|---|---|

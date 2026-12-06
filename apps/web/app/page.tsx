@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { Logo } from "@/components/AppShell";
 
 const FEATURES = [
@@ -10,7 +11,21 @@ const FEATURES = [
   ["Safe by design", "Outbound-only agent, no remote shell, per-server revocable credentials and strict tenant isolation."],
 ];
 
-export default function Landing() {
+export const dynamic = "force-dynamic";
+
+/** A company's own install has no marketing page: go straight to sign-in (or first-run setup). */
+async function edition(): Promise<{ edition: string; needs_setup: boolean } | null> {
+  try {
+    const r = await fetch(`${process.env.API_INTERNAL_URL || "http://localhost:8000"}/api/v1/setup`, { cache: "no-store" });
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export default async function Landing() {
+  const e = await edition();
+  if (e?.edition === "company") redirect(e.needs_setup ? "/signup" : "/signin");
   return (
     <div className="min-h-screen bg-white dark:bg-zinc-950">
       <header className="mx-auto flex max-w-[1240px] items-center justify-between px-4 py-4">

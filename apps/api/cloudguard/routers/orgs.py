@@ -48,6 +48,7 @@ def me_payload(db: Session, user: User, sess: UserSession) -> dict:
         "active_organization": active,
         "csrf_token": sess.csrf_token,
         "email_configured": emailer.email_configured(),
+        "edition": "company" if get_settings().company else "saas",
     }
 
 
@@ -58,6 +59,8 @@ def org_payload(db: Session, org: Organization, role: str) -> dict:
 @router.post("/organizations", status_code=201)
 def create_organization(body: OrgCreateIn, request: Request, auth: Auth = Depends(current_auth), db: Session = Depends(get_db)):
     ratelimit.enforce(request, "org-create", 5, str(auth.user.id))
+    if get_settings().company and db.scalar(select(func.count()).select_from(Organization)) > 0:
+        raise HTTPException(status_code=403, detail="This installation has one organization. Ask an administrator for an invitation.")
     org = create_org(db, request, auth.user, body.name)
     auth.session.active_organization_id = org.id
     db.commit()

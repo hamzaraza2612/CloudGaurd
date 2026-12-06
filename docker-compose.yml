@@ -1,6 +1,7 @@
 # CloudGuard single-node deployment. See docs/DEPLOYMENT.md.
 x-api-env: &api-env
   CG_ENV: production
+  CG_EDITION: ${CG_EDITION:-company}
   CG_DATABASE_URL: postgresql+psycopg://cloudguard:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/cloudguard
   CG_REDIS_URL: redis://redis:6379/0
   CG_SECRET_KEY: ${CG_SECRET_KEY:?set CG_SECRET_KEY}

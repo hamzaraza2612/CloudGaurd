@@ -162,9 +162,9 @@ export function BarList({ items, unit = "" }: { items: { label: string; value: n
 export function Stat({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: "good" | "warn" | "bad" }) {
   const c = tone === "bad" ? "text-red-600 dark:text-red-400" : tone === "warn" ? "text-amber-600 dark:text-amber-400" : tone === "good" ? "text-brand dark:text-brand-bright" : "";
   return (
-    <div className="min-w-0 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+    <div className="min-w-0 rounded-xl border border-zinc-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)] dark:border-zinc-800 dark:bg-zinc-900/70 dark:shadow-none">
       <div className="text-xs font-medium text-zinc-500">{label}</div>
-      <div className={`mt-1 truncate text-2xl font-bold tabular-nums ${c}`}>{value}</div>
+      <div className={`mt-1 truncate text-2xl font-semibold tabular-nums ${c}`}>{value}</div>
       {sub && <div className="mt-0.5 truncate text-xs text-zinc-500">{sub}</div>}
     </div>
   );

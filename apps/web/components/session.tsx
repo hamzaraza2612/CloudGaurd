@@ -9,6 +9,7 @@ export type Me = {
   organizations: { id: string; name: string; role: Role }[];
   active_organization: { id: string; name: string; role: Role } | null;
   email_configured: boolean;
+  edition?: "saas" | "company";
 };
 
 const RANK: Record<Role, number> = { viewer: 0, operator: 1, admin: 2, owner: 3 };

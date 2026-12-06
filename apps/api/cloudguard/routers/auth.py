@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from .. import audit, emailer, ratelimit
@@ -69,13 +69,29 @@ def _accept_invitation(db: Session, request: Request, user: User, raw: str) -> I
     return inv
 
 
+def _user_count(db: Session) -> int:
+    return db.scalar(select(func.count()).select_from(User)) or 0
+
+
 @router.post("/auth/register", status_code=201)
 def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)):
     _rl(request, "register")
     email = body.email.lower()
+    first_run = False
+    if get_settings().company:
+        db.execute(text("SELECT pg_advisory_xact_lock(727001)"))  # two first sign-ups at once must not both become owner
+        # One company per install: the very first account sets it up, everyone else joins by invitation.
+        first_run = _user_count(db) == 0
+        if not first_run and not body.invitation_token:
+            raise HTTPException(status_code=403, detail="Sign-up is closed. Ask an administrator for an invitation.")
+        if first_run and not body.organization_name:
+            raise HTTPException(status_code=422, detail="Enter your company name")
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status_code=400, detail="Unable to register with this email address")
     user = User(email=email, name=body.name, password_hash=hash_password(body.password))
+    if first_run:
+        user.is_platform_admin = True
+        user.email_verified_at = utcnow()  # nobody else could have received a verification mail yet
     db.add(user)
     db.flush()
     audit.record(db, "user.registered", request=request, actor_id=user.id, resource_type="user", resource_id=user.id)
@@ -172,6 +188,14 @@ def resend_verification(request: Request, auth: Auth = Depends(current_auth), db
         _send_verification(db, auth.user)
         db.commit()
     return {"ok": True, "email_configured": emailer.email_configured()}
+
+
+@router.get("/setup")
+def setup_state(db: Session = Depends(get_db)):
+    """Public: which edition runs here and whether the first account still has to be created."""
+    company = get_settings().company
+    return {"edition": "company" if company else "saas",
+            "needs_setup": company and _user_count(db) == 0}
 
 
 @router.get("/me")

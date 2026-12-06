@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Button, Card, Confirm, ErrorBox, Notice, PageHeader, Spinner, Stat, Status, Table, cx } from "@/components/ui";
+import { Button, Card, Confirm, Empty, ErrorBox, Notice, PageHeader, Spinner, Stat, Status, Table, cx } from "@/components/ui";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
 import { dt } from "@/lib/format";
@@ -10,13 +10,15 @@ import { useApi } from "@/lib/hooks";
 const money = (c: number | null, cur: string) => (c == null ? "Contact us" : new Intl.NumberFormat(undefined, { style: "currency", currency: cur }).format(c / 100));
 
 export default function Billing() {
-  const { can, tz } = useSession();
-  const sub = useApi<any>("/billing/subscription");
-  const usage = useApi<any>("/billing/usage");
-  const plans = useApi<any>("/billing/plans");
+  const { can, tz, me } = useSession();
+  const company = me?.edition === "company";
+  const sub = useApi<any>(company ? null : "/billing/subscription");
+  const usage = useApi<any>(company ? null : "/billing/usage");
+  const plans = useApi<any>(company ? null : "/billing/plans");
   const [err, setErr] = useState<unknown>(null);
   const [cancel, setCancel] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  if (company) return <Empty title="No subscription needed">This is your company&apos;s own CloudGuard: there are no plans or limits.</Empty>;
   if (sub.loading || usage.loading || plans.loading) return <Spinner />;
   if (sub.error) return <ErrorBox error={sub.error} retry={sub.reload} />;
   const s = sub.data, u = usage.data;

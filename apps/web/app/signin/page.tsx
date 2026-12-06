@@ -6,14 +6,20 @@ import { Suspense, useState } from "react";
 import { AuthCard } from "@/components/AuthCard";
 import { Button, ErrorBox, Field, Input } from "@/components/ui";
 import { api } from "@/lib/api";
+import { useSetup } from "@/lib/setup";
 
 function SignIn() {
   const router = useRouter();
   const next = useSearchParams().get("next");
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const setup = useSetup().data;
+  const company = setup?.edition === "company";
+  const footer = setup?.needs_setup ? <>First time here? <Link className="font-semibold text-brand" href="/signup">Set up CloudGuard</Link></>
+    : company ? <>No account? Ask your administrator for an invitation.</>
+    : <>No account? <Link className="font-semibold text-brand" href="/signup">Start a free trial</Link></>;
   return (
-    <AuthCard title="Sign in" footer={<>No account? <Link className="font-semibold text-brand" href="/signup">Start a free trial</Link></>}>
+    <AuthCard title="Sign in" footer={footer}>
       <form method="post" className="grid gap-4" onSubmit={async (e) => {
         e.preventDefault();
         const f = new FormData(e.currentTarget);

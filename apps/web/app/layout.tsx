@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import "@fontsource-variable/inter";
 import "./globals.css";
 
 export const metadata: Metadata = { title: { default: "CloudGuard", template: "%s · CloudGuard" }, description: "Servers, containers, APM, logs, uptime and browser monitoring" };

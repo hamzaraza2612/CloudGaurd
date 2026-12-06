@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CG_", env_file=".env", extra="ignore")
 
     env: str = "development"  # development | test | production
+    # saas: public sign-up, organizations, plans and billing.
+    # company: one company's own install. No plans, limits or billing; the first account sets it up, others join by invitation.
+    edition: str = "saas"
     database_url: str = "postgresql+psycopg://postgres@localhost:5432/cloudguard"
     redis_url: str = ""  # empty -> in-process fallbacks (dev/test only)
     secret_key: str = "change-me-dev-only"
@@ -87,6 +90,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.env == "production"
+
+    @property
+    def company(self) -> bool:
+        return self.edition == "company"
 
     @property
     def agent_url(self) -> str:

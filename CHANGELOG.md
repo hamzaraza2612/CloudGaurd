@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 — 2026-12-06
+- **Company edition** (`CG_EDITION=company`, default in Docker Compose): single company, no plans or billing, invitation-only
+  sign-up, first-run setup creates the owner. See docs/COMPANY_EDITION.md.
+- New **Overview**: health banner, KPI tiles with trends, fleet CPU/memory/network charts, hosts table with CPU trend,
+  host map coloured by CPU/memory/disk, **Docker top containers by CPU and memory**, containers needing attention,
+  open alerts and a readable events timeline (OOM kills, restarts, deployments) instead of raw audit actions.
+- New **Containers** page: every container on every host with live CPU, memory, network, disk I/O and restarts; filters and sorting.
+- New API: `GET /api/v1/overview`, `GET /api/v1/containers`, `GET /api/v1/setup`.
+- UI: Inter font, icon navigation with a quiet active state and thin scrollbar, **Ctrl/⌘+K search** (pages, hosts,
+  services, containers), account menu, refined cards, tables and time picker.
+- Docs: WhatsApp access-token guide (docs/MONITORING.md).
+
 ## 0.3.0 — 2026-12-05
 - Agent 0.3 (Linux): CPU by type and per core, cached/buffers, swap, disk I/O and inodes, interface errors/drops, TCP states,
   top processes (secrets stripped on the host), per-container CPU/memory/network/block I/O.

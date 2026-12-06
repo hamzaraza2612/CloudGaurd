@@ -9,7 +9,14 @@ from ..deps import OrgCtx, org_ctx, require
 from ..models import Invoice, Plan
 from ..schemas import CheckoutIn
 
-router = APIRouter(prefix="/api/v1/billing", tags=["billing"])
+
+
+def _saas_only():
+    if get_settings().company:  # a company's own install has no billing
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+router = APIRouter(prefix="/api/v1/billing", tags=["billing"], dependencies=[Depends(_saas_only)])
 
 
 def plan_out(p: Plan) -> dict:

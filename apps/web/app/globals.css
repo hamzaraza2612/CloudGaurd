@@ -6,3 +6,12 @@
 .dark { color-scheme: dark; --z400: 139 150 168; --z500: 149 161 179; --z600: 174 184 199; }
 body { @apply bg-zinc-50 text-ink antialiased dark:bg-zinc-950 dark:text-zinc-100; }
 a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #00a862; outline-offset: 2px; }
+
+body { font-feature-settings: "cv11", "ss01"; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+/* thin, quiet scrollbars (sidebar, tables, drop-downs) */
+.thin-scroll { scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / 0.12) transparent; }
+.thin-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.thin-scroll::-webkit-scrollbar-thumb { background: rgb(255 255 255 / 0.12); border-radius: 6px; }
+.thin-scroll::-webkit-scrollbar-track { background: transparent; }
+* { scrollbar-width: thin; }

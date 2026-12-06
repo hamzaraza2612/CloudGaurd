@@ -37,7 +37,15 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 - **Web**: dark/light theme, global time picker, grouped nav, pages: service map, query, dashboards, SLOs, browser,
   add-server tabs for Linux/Windows/Kubernetes, setup snippets for every language.
 
+## Added in 0.4
+- **Company edition** (`CG_EDITION=company`): no billing/plans/limits, invitation-only, first-run owner setup, one organization.
+- **Overview** rebuilt on `/api/v1/overview` (health banner, KPIs with trends, fleet charts, host table + map, Docker top
+  containers, problem containers, alerts, events); **Containers** fleet page; Ctrl+K search; account menu; Inter + icons.
+
 ## Test results
+- 0.4: API 75 passed (adds company edition 3, overview/containers 1 with tenancy isolation); web lint, typecheck,
+  unit tests, production build OK; real stack in company mode: `/` → sign-in, `/signup` invitation-only, billing 404,
+  overview and containers with live agent data, dark/light, 390 px without horizontal scroll, no console errors.
 - 0.3: API 71 passed, agent 9 passed, web lint + typecheck + 4 unit tests + production build OK.
 - Real stack 0.3 (Docker, nginx/TLS): OTLP traces/logs/metrics over HTTP and gRPC (bad key → UNAUTHENTICATED),
   deployment marker, service map, trace logs, log search by trace id, CGQL, dashboard, SLO, SLO-burn and anomaly rules,

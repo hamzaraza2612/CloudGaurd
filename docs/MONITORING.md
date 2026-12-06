@@ -30,6 +30,25 @@ key derived from `CG_SECRET_KEY`) and masked in the UI. **Send test** checks del
 
 Delivery happens after the alert is committed; a failing channel never blocks alerting or other channels.
 
+### WhatsApp: what the access token is and how to get one
+The **access token** is the password CloudGuard uses to call Meta's WhatsApp Cloud API on behalf of your WhatsApp
+Business number (it is sent as `Authorization: Bearer <token>` to `graph.facebook.com`). You need three things:
+
+1. **An app**: go to developers.facebook.com → *My Apps* → *Create app* → type *Business* → add the **WhatsApp** product.
+2. **Phone number id**: *WhatsApp → API Setup* shows a test number and its **Phone number ID** (a long number, not the
+   phone number itself). For production, add your company number there.
+3. **Access token**:
+   - *Temporary* (testing only): the token on the API Setup page. It expires after **24 hours**.
+   - *Permanent* (production): business.facebook.com → *Business settings → Users → System users* → *Add*
+     (role Admin) → *Add assets*: your app (full control) and WhatsApp account → *Generate new token*, choose the app,
+     tick `whatsapp_business_messaging` and `whatsapp_business_management`, expiry *Never*. Copy it once; it is not shown again.
+4. **Template** (needed to reach people who have not messaged your number in the last 24 hours): *WhatsApp → Message
+   templates → Create*, category *Utility*, body with one parameter, e.g. `CloudGuard alert: {{1}}`. Wait for approval,
+   then enter its name and language (e.g. `en_US`) in the channel.
+
+In CloudGuard: **Alert channels → Add → WhatsApp**, paste the token and phone number id, add recipients as `+923001234567`
+(comma separated), then press **Send test**. The token is stored encrypted and shown masked afterwards.
+
 ## Public status page
 Uptime → *Public status page*: choose an address (`/status/<slug>`), title and description. It lists monitors marked
 "show on status page" with current state, 30 daily uptime bars and incidents of the last 14 days. It never shows URLs,

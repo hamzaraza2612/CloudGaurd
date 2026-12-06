@@ -15,6 +15,9 @@ RUN npm run build
 
 FROM node:22-alpine
 WORKDIR /app
+ARG API_INTERNAL_URL=http://api:8000
+# the landing page asks the API at request time whether this is a company install
+ENV API_INTERNAL_URL=$API_INTERNAL_URL
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 RUN addgroup -S web && adduser -S web -G web
 COPY --from=build /app/.next/standalone ./

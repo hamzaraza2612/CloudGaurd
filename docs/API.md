@@ -134,6 +134,9 @@ Base path `/api/v1`. Browser clients use the session cookie plus the `x-csrf-tok
 | POST | `/api/v1/admin/organizations/{org_id}/plan/{plan_code}` | platform |
 | POST | `/api/v1/admin/organizations/{org_id}/suspend` | platform |
 | GET | `/api/v1/dashboard` | platform |
+| GET | `/api/v1/overview` | overview |
+| GET | `/api/v1/containers` | overview |
+| GET | `/api/v1/setup` | auth (public) |
 | GET | `/api/v1/health` | platform |
 | GET | `/api/v1/ready` | platform |
 | GET | `/api/v1/containers/{container_id}` | servers |

@@ -63,18 +63,24 @@ def usage(db: Session, org_id: uuid.UUID) -> dict:
 
 def require_usable(db: Session, org_id: uuid.UUID) -> tuple[Subscription, Plan]:
     sub, plan = effective(db, org_id)
+    if get_settings().company:  # a company's own install has no plans or limits
+        return sub, plan
     if sub.status not in USABLE:
         raise HTTPException(status_code=402, detail="Your subscription is not active. Choose a plan on the Subscription page to continue.")
     return sub, plan
 
 
 def check_server_limit(db: Session, org_id: uuid.UUID) -> None:
+    if get_settings().company:
+        return
     _, plan = require_usable(db, org_id)
     if plan.max_servers is not None and usage(db, org_id)["servers"] >= plan.max_servers:
         raise HTTPException(status_code=402, detail=f"Your {plan.name} plan allows {plan.max_servers} servers. Upgrade to add more.")
 
 
 def check_member_limit(db: Session, org_id: uuid.UUID, pending: int = 0) -> None:
+    if get_settings().company:
+        return
     _, plan = require_usable(db, org_id)
     if plan.max_members is not None and usage(db, org_id)["members"] + pending >= plan.max_members:
         raise HTTPException(status_code=402, detail=f"Your {plan.name} plan allows {plan.max_members} members. Upgrade to add more.")

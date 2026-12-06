@@ -21,7 +21,7 @@ export function ThemeToggle() {
   const dark = theme === "dark";
   return (
     <button type="button" onClick={() => set(dark ? "light" : "dark")} aria-label={dark ? "Switch to light mode" : "Switch to dark mode"} title={dark ? "Light mode" : "Dark mode"}
-      className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-600 hover:bg-zinc-100 dark:hover:bg-zinc-800">
+      className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-ink dark:hover:bg-zinc-800 dark:hover:text-zinc-100">
       {dark ? (
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
       ) : (
@@ -68,10 +68,10 @@ export const useTimeRange = () => useContext(Ctx);
 export function TimePicker({ className }: { className?: string }) {
   const { range, setRange } = useTimeRange();
   return (
-    <div role="group" aria-label="Time range" className={cx("flex overflow-hidden rounded-lg border border-zinc-200 text-xs dark:border-zinc-800", className)}>
+    <div role="group" aria-label="Time range" className={cx("flex gap-0.5 rounded-lg bg-zinc-100 p-0.5 text-xs dark:bg-zinc-900", className)}>
       {RANGES.map((r) => (
         <button key={r.key} type="button" onClick={() => setRange(r.key)} aria-pressed={range === r.key}
-          className={cx("min-h-9 px-2.5 font-medium", range === r.key ? "bg-brand text-white" : "bg-white text-zinc-600 hover:bg-zinc-50 dark:bg-zinc-900 dark:hover:bg-zinc-800")}>
+          className={cx("min-h-8 rounded-md px-2.5 font-medium transition", range === r.key ? "bg-white text-ink shadow-sm dark:bg-zinc-700 dark:text-white" : "text-zinc-500 hover:text-ink dark:hover:text-zinc-100")}>
           {r.key}
         </button>
       ))}

@@ -9,17 +9,17 @@ export function cx(...c: (string | false | null | undefined)[]) {
 
 export function Button({ variant = "primary", className, ...p }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "secondary" | "danger" | "ghost" }) {
   const v = {
-    primary: "bg-brand text-white hover:bg-brand-dark disabled:bg-brand/50",
+    primary: "bg-brand text-white shadow-sm shadow-brand/20 hover:bg-brand-dark disabled:bg-brand/50",
     secondary: "border border-zinc-300 bg-white text-ink hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800",
     danger: "bg-red-600 text-white hover:bg-red-700 disabled:bg-red-300",
     ghost: "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800",
   }[variant];
-  return <button {...p} className={cx("inline-flex min-h-10 items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold transition disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand", v, className)} />;
+  return <button {...p} className={cx("inline-flex min-h-9 items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-medium transition disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand", v, className)} />;
 }
 
 export function LinkButton({ href, children, variant = "primary" }: { href: string; children: ReactNode; variant?: "primary" | "secondary" }) {
   return (
-    <Link href={href} className={cx("inline-flex min-h-10 items-center justify-center rounded-lg px-4 text-sm font-semibold", variant === "primary" ? "bg-brand text-white hover:bg-brand-dark" : "border border-zinc-300 bg-white hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900")}>
+    <Link href={href} className={cx("inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3.5 text-sm font-medium", variant === "primary" ? "bg-brand text-white shadow-sm shadow-brand/20 hover:bg-brand-dark" : "border border-zinc-300 bg-white hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900")}>
       {children}
     </Link>
   );
@@ -27,10 +27,10 @@ export function LinkButton({ href, children, variant = "primary" }: { href: stri
 
 export function Card({ title, actions, children, className }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={cx("min-w-0 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900", className)}>
+    <section className={cx("min-w-0 rounded-xl border border-zinc-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)] dark:border-zinc-800 dark:bg-zinc-900/70 dark:shadow-none", className)}>
       {(title || actions) && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          {title && <h2 className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">{title}</h2>}
+          {title && <h2 className="text-[13px] font-semibold text-zinc-800 dark:text-zinc-200">{title}</h2>}
           {actions}
         </div>
       )}
@@ -54,7 +54,7 @@ export function PageHeader({ title, crumbs, actions, subtitle }: { title: ReactN
       )}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight">{title}</h1>
           {subtitle && <p className="mt-1 text-sm text-zinc-500">{subtitle}</p>}
         </div>
         {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
@@ -189,7 +189,7 @@ export function Table({ head, children }: { head: ReactNode[]; children: ReactNo
     <div className="overflow-x-auto">
       <table className="w-full border-collapse text-sm">
         <thead>
-          <tr>{head.map((h, i) => <th key={i} className="whitespace-nowrap border-b border-zinc-200 px-2 py-2 text-left text-xs font-semibold text-zinc-500 dark:border-zinc-800">{h}</th>)}</tr>
+          <tr>{head.map((h, i) => <th key={i} className="whitespace-nowrap border-b border-zinc-200 px-2 py-2 text-left text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:border-zinc-800">{h}</th>)}</tr>
         </thead>
         <tbody className="[&>tr>td]:border-b [&>tr>td]:border-zinc-100 [&>tr>td]:px-2 [&>tr>td]:py-2.5 dark:[&>tr>td]:border-zinc-800">{children}</tbody>
       </table>
@@ -199,9 +199,9 @@ export function Table({ head, children }: { head: ReactNode[]; children: ReactNo
 
 export function Stat({ label, value, sub, tone }: { label: string; value: ReactNode; sub?: ReactNode; tone?: "green" | "red" | "amber" }) {
   return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-      <div className="text-sm text-zinc-500">{label}</div>
-      <div className={cx("mt-1 text-2xl font-bold tabular-nums", tone === "green" && "text-brand", tone === "red" && "text-red-600", tone === "amber" && "text-amber-600")}>{value}</div>
+    <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)] dark:border-zinc-800 dark:bg-zinc-900/70 dark:shadow-none">
+      <div className="text-xs font-medium text-zinc-500">{label}</div>
+      <div className={cx("mt-1 text-2xl font-semibold tabular-nums", tone === "green" && "text-brand", tone === "red" && "text-red-600", tone === "amber" && "text-amber-600")}>{value}</div>
       {sub && <div className="mt-1 text-xs text-zinc-500">{sub}</div>}
     </div>
   );
