@@ -19,6 +19,20 @@ Container logs of the stack itself use json-file rotation (10 MB × 3).
 `infra/nginx/certs/` and reloads nginx. Certbot's systemd timer handles renewal. Webroot mode also works:
 `/.well-known/acme-challenge/` is served from the `certbot-www` volume.
 
+## TLS with your own certificate
+If you already have a certificate for the domain (or a wildcard such as `*.example.com`):
+1. Put the certificate **followed by the intermediate/chain certificates** in `infra/nginx/certs/fullchain.pem`
+   (`cat your_domain.crt intermediate.crt > fullchain.pem`) and the private key in `infra/nginx/certs/privkey.pem`
+   (`chmod 600`). The key must be unencrypted (no passphrase).
+2. Check they belong together — both commands must print the same value:
+   `openssl x509 -noout -modulus -in fullchain.pem | sha256sum` and `openssl rsa -noout -modulus -in privkey.pem | sha256sum`.
+3. `docker compose restart nginx` (or run `scripts/install-server.sh`, which skips Let's Encrypt when the files exist).
+Renew it yourself before it expires; uptime checks on the CloudGuard URL warn 14 days ahead.
+
+If `docker compose` says "requires buildx plugin" / "the --mount option requires BuildKit", the server has the
+distribution's Docker without buildx: install `docker-buildx-plugin` from Docker's apt repository (the install script
+does this), or build once with `DOCKER_BUILDKIT=1 docker build ...` and start with `docker compose up -d --no-build`.
+
 ## Firewall
 Allow inbound 80/tcp and 443/tcp (plus SSH), and 4317/tcp only if apps send OTLP over gRPC (`CG_OTLP_GRPC_PORT`). Monitored servers only need outbound HTTPS to the platform.
 ```bash
