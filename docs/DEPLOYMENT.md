@@ -25,7 +25,7 @@ If you already have a certificate for the domain (or a wildcard such as `*.examp
    (`cat your_domain.crt intermediate.crt > fullchain.pem`) and the private key in `infra/nginx/certs/privkey.pem`
    (`chmod 600`). The key must be unencrypted (no passphrase).
 2. Check they belong together — both commands must print the same value:
-   `openssl x509 -noout -modulus -in fullchain.pem | sha256sum` and `openssl rsa -noout -modulus -in privkey.pem | sha256sum`.
+   `openssl x509 -in fullchain.pem -noout -pubkey | sha256sum` and `openssl pkey -in privkey.pem -pubout | sha256sum` (works for RSA and EC keys).
 3. `docker compose restart nginx` (or run `scripts/install-server.sh`, which skips Let's Encrypt when the files exist).
 Renew it yourself before it expires; uptime checks on the CloudGuard URL warn 14 days ahead.
 
