@@ -33,6 +33,37 @@ If `docker compose` says "requires buildx plugin" / "the --mount option requires
 distribution's Docker without buildx: install `docker-buildx-plugin` from Docker's apt repository (the install script
 does this), or build once with `DOCKER_BUILDKIT=1 docker build ...` and start with `docker compose up -d --no-build`.
 
+## Behind another reverse proxy (gateway nginx, load balancer)
+Point the gateway at CloudGuard's **HTTPS** port (`CG_HTTPS_PORT`, e.g. 8443) with `https://`; the HTTP port only
+redirects. In `.env` set `CG_PUBLIC_URL` to the address people use (e.g. `https://monitor.example.com`, no port) and
+`CG_TRUSTED_PROXIES` to the gateway's IP as CloudGuard sees it, so rate limits and the audit log use the visitor's IP.
+Then `docker compose up -d`.
+
+```nginx
+upstream cloudguard { server 192.168.10.45:8443; keepalive 16; }
+server {
+    listen 443 ssl;
+    server_name monitor.example.com;
+    ssl_certificate     /path/fullchain.pem;
+    ssl_certificate_key /path/privkey.pem;
+    client_max_body_size 50M;
+    location / {
+        proxy_pass https://cloudguard;
+        proxy_ssl_server_name on;
+        proxy_ssl_name monitor.example.com;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}
+```
+OTLP/gRPC (4317) is not passed through such a gateway; apps should use `http/protobuf` to the public URL.
+
 ## Firewall
 Allow inbound 80/tcp and 443/tcp (plus SSH), and 4317/tcp only if apps send OTLP over gRPC (`CG_OTLP_GRPC_PORT`). Monitored servers only need outbound HTTPS to the platform.
 ```bash
