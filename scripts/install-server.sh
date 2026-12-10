@@ -49,6 +49,12 @@ if [ ! -f infra/nginx/certs/fullchain.pem ]; then
   fi
 fi
 docker compose up -d --build
-echo "Waiting for API..."; for i in $(seq 1 60); do curl -fsk "https://localhost/api/v1/health" >/dev/null && break; sleep 3; done
-echo "Done. Create the first admin with:"
-echo "  docker compose exec api python -m cloudguard.cli create-user $EMAIL 'Your Company' --platform-admin"
+HTTPS_PORT=$(grep -E '^CG_HTTPS_PORT=' .env | cut -d= -f2); HTTPS_PORT=${HTTPS_PORT:-443}
+EDITION=$(grep -E '^CG_EDITION=' .env | cut -d= -f2); EDITION=${EDITION:-company}
+echo "Waiting for API..."; for i in $(seq 1 60); do curl -fsk "https://localhost:$HTTPS_PORT/api/v1/health" >/dev/null && break; sleep 3; done
+echo "Done. Create the owner account now (run it from $PWD):"
+if [ "$EDITION" = company ]; then
+  echo "  cd $PWD && docker compose exec api python -m cloudguard.cli create-user $EMAIL 'Your Company'"
+else
+  echo "  cd $PWD && docker compose exec api python -m cloudguard.cli create-user $EMAIL 'Your Company' --platform-admin"
+fi

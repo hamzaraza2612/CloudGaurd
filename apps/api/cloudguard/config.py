@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     redis_url: str = ""  # empty -> in-process fallbacks (dev/test only)
     secret_key: str = "change-me-dev-only"
     public_url: str = "http://localhost:3000"  # browser-facing base URL
+    otlp_grpc_port: int = 4317  # host port nginx publishes OTLP/gRPC on (shown on the set-up page)
     api_public_url: str = ""  # agent-facing base URL; defaults to public_url
     cors_origins: str = ""  # comma separated; same-origin deployments leave empty
 

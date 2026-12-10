@@ -60,7 +60,7 @@ def list_keys(ctx: OrgCtx = Depends(require("admin")), db: Session = Depends(get
     keys = db.scalars(select(IngestKey).where(IngestKey.organization_id == ctx.org_id).order_by(IngestKey.created_at.desc())).all()
     base = get_settings().public_url.rstrip("/")
     host = base.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0] if "]" not in base else base.split("://", 1)[-1].split("]")[0] + "]"
-    return {"items": [_key_out(k) for k in keys], "endpoint": base + "/v1/traces", "base_url": base, "grpc_endpoint": f"https://{host}:4317"}
+    return {"items": [_key_out(k) for k in keys], "endpoint": base + "/v1/traces", "base_url": base, "grpc_endpoint": f"https://{host}:{get_settings().otlp_grpc_port}"}
 
 
 @router.post("/api/v1/ingest-keys", status_code=201)

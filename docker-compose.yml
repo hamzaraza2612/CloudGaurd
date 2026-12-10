@@ -6,6 +6,7 @@ x-api-env: &api-env
   CG_REDIS_URL: redis://redis:6379/0
   CG_SECRET_KEY: ${CG_SECRET_KEY:?set CG_SECRET_KEY}
   CG_PUBLIC_URL: ${CG_PUBLIC_URL:?set CG_PUBLIC_URL}
+  CG_OTLP_GRPC_PORT: ${CG_OTLP_GRPC_PORT:-4317}
   CG_COOKIE_SECURE: "true"
   CG_STORAGE_BACKEND: ${CG_STORAGE_BACKEND:-local}
   CG_STORAGE_LOCAL_DIR: /var/lib/cloudguard/logs
