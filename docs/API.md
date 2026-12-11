@@ -57,7 +57,7 @@ Base path `/api/v1`. Browser clients use the session cookie plus the `x-csrf-tok
 | GET | `/api/v1/apm/services` | apm |
 | GET | `/api/v1/apm/services/{service}` | apm |
 | PATCH | `/api/v1/apm/services/{service}/settings` | apm |
-| GET | `/api/v1/apm/traces?service=&error=&min_ms=&q=&sort=recent|slowest&limit=` | apm (trace roots with span/service counts; `minutes` 5, 10, 15, 60 … 10080) |
+| GET | `/api/v1/apm/traces?service=&error=&min_ms=&q=&sort=recent&limit=` | apm (trace roots with span/service counts; `sort` recent or slowest; `minutes` 5, 10, 15, 60 … 10080) |
 | GET | `/api/v1/apm/traces/{trace_id}` | apm |
 | GET | `/api/v1/ingest-keys` | apm |
 | POST | `/api/v1/ingest-keys` | apm |
