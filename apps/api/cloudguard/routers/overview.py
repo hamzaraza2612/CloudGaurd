@@ -65,7 +65,7 @@ def _event_text(ev: ContainerEvent, name: str) -> tuple[str, str]:
 
 
 @router.get("/overview")
-def overview(minutes: int = Query(60, ge=15, le=10080), ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+def overview(minutes: int = Query(60, ge=5, le=10080), ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     now = utcnow()
     since = now - timedelta(minutes=minutes)
     bucket = _bucket(minutes)

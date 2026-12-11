@@ -26,7 +26,7 @@ export default function Trace() {
   const root = d.spans[0];
   return (
     <>
-      <PageHeader crumbs={[{ href: "/apm", label: "APM" }, ...(root ? [{ href: `/apm/${encodeURIComponent(root.service)}`, label: root.service }] : []), { label: "Trace" }]}
+      <PageHeader crumbs={[{ href: "/traces", label: "Traces" }, ...(root ? [{ href: `/apm/${encodeURIComponent(root.service)}`, label: root.service }] : []), { label: "Trace" }]}
         title={root ? root.name : "Trace"} subtitle={<span className="font-mono">{d.trace_id}</span>} />
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
         <Pill>{ms(d.duration_ms)}</Pill><Pill>{d.span_count} spans</Pill>{d.error ? <Pill tone="red">Has errors</Pill> : <Pill tone="green">OK</Pill>}

@@ -44,8 +44,8 @@ function layout(nodes: Node[], edges: Edge[]) {
 }
 
 export default function ServiceMap() {
-  const { minutes } = useTimeRange();
-  const m = useApi<{ nodes: Node[]; edges: Edge[] }>(`/apm/map?minutes=${minutes}`, 60000);
+  const { minutes, poll } = useTimeRange();
+  const m = useApi<{ nodes: Node[]; edges: Edge[] }>(`/apm/map?minutes=${minutes}`, poll);
   const [focus, setFocus] = useState<string | null>(null);
   if (m.loading && !m.data) return <Spinner />;
   if (m.error) return <ErrorBox error={m.error} retry={m.reload} />;

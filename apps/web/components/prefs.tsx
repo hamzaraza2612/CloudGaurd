@@ -34,7 +34,10 @@ export function ThemeToggle() {
 /* ---------------------------------------------------------------- global time range */
 
 export const RANGES = [
-  { key: "15m", label: "15 min", minutes: 15 },
+  { key: "live", label: "Live (last 5 minutes, refreshes every 10 s)", minutes: 5 },
+  { key: "5m", label: "5 minutes", minutes: 5 },
+  { key: "10m", label: "10 minutes", minutes: 10 },
+  { key: "15m", label: "15 minutes", minutes: 15 },
   { key: "1h", label: "1 hour", minutes: 60 },
   { key: "6h", label: "6 hours", minutes: 360 },
   { key: "24h", label: "24 hours", minutes: 1440 },
@@ -42,8 +45,12 @@ export const RANGES = [
 ] as const;
 export type RangeKey = (typeof RANGES)[number]["key"];
 
-type TimeCtx = { range: RangeKey; minutes: number; setRange: (r: RangeKey) => void; serverRange: "1h" | "6h" | "24h" | "7d" };
-const Ctx = createContext<TimeCtx>({ range: "1h", minutes: 60, setRange: () => {}, serverRange: "1h" });
+type TimeCtx = {
+  range: RangeKey; minutes: number; setRange: (r: RangeKey) => void; serverRange: "1h" | "6h" | "24h" | "7d";
+  /** true for the Live view */ live: boolean;
+  /** how often pages should refresh, in ms */ poll: number;
+};
+const Ctx = createContext<TimeCtx>({ range: "1h", minutes: 60, setRange: () => {}, serverRange: "1h", live: false, poll: 30000 });
 
 export function TimeProvider({ children }: { children: ReactNode }) {
   const [range, setR] = useState<RangeKey>("1h");
@@ -58,9 +65,11 @@ export function TimeProvider({ children }: { children: ReactNode }) {
     try { localStorage.setItem("cg-range", r); } catch { /* ignore */ }
   };
   const minutes = RANGES.find((r) => r.key === range)!.minutes;
-  // the host metrics API has no 15-minute range; it uses the 1-hour series instead
-  const serverRange = range === "15m" ? "1h" : (range as "1h" | "6h" | "24h" | "7d");
-  return <Ctx.Provider value={{ range, minutes, setRange, serverRange }}>{children}</Ctx.Provider>;
+  // the host metrics API has nothing shorter than an hour; short ranges use the 1-hour series
+  const serverRange = minutes < 60 ? "1h" : (range as "1h" | "6h" | "24h" | "7d");
+  const live = range === "live";
+  const poll = live ? 10000 : minutes <= 15 ? 20000 : 60000;
+  return <Ctx.Provider value={{ range, minutes, setRange, serverRange, live, poll }}>{children}</Ctx.Provider>;
 }
 
 export const useTimeRange = () => useContext(Ctx);
@@ -68,13 +77,26 @@ export const useTimeRange = () => useContext(Ctx);
 export function TimePicker({ className }: { className?: string }) {
   const { range, setRange } = useTimeRange();
   return (
-    <div role="group" aria-label="Time range" className={cx("flex gap-0.5 rounded-lg bg-zinc-100 p-0.5 text-xs dark:bg-zinc-900", className)}>
-      {RANGES.map((r) => (
-        <button key={r.key} type="button" onClick={() => setRange(r.key)} aria-pressed={range === r.key}
-          className={cx("min-h-8 rounded-md px-2.5 font-medium transition", range === r.key ? "bg-white text-ink shadow-sm dark:bg-zinc-700 dark:text-white" : "text-zinc-500 hover:text-ink dark:hover:text-zinc-100")}>
-          {r.key}
-        </button>
-      ))}
+    <div role="group" aria-label="Time range" className={cx("flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5 text-xs dark:bg-zinc-900", className)}>
+      {RANGES.map((r) => {
+        const on = range === r.key;
+        return (
+          <button key={r.key} type="button" onClick={() => setRange(r.key)} aria-pressed={on} title={r.label}
+            className={cx("flex min-h-8 items-center gap-1.5 rounded-md px-2.5 font-medium transition",
+              on ? "bg-white text-ink shadow-sm dark:bg-zinc-700 dark:text-white" : "text-zinc-500 hover:text-ink dark:hover:text-zinc-100",
+              r.key === "live" && "mr-1")}>
+            {r.key === "live" ? (
+              <>
+                <span className="relative flex h-2 w-2" aria-hidden>
+                  {on && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-500 opacity-75" />}
+                  <span className={cx("relative inline-flex h-2 w-2 rounded-full", on ? "bg-red-500" : "bg-zinc-400")} />
+                </span>
+                Live
+              </>
+            ) : r.key}
+          </button>
+        );
+      })}
     </div>
   );
 }

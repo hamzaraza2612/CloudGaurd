@@ -299,3 +299,41 @@ def test_runtime_charts_from_dotnet_metrics(owner):
     one = owner.get("/api/v1/apm/services/cmsportal/metric?name=process.runtime.dotnet.gc.collections.count&split=generation&minutes=15").json()
     assert [s["name"] for s in one["series"]] == ["gen0", "gen2"] and one["series"][0]["points"][-1]["v"] == 2.0
     assert owner.get("/api/v1/apm/services/cmsportal/runtime?minutes=7").status_code == 422
+
+
+def test_short_windows_idle_services_and_trace_list(owner):
+    key = _key(owner)
+    a = new_client()
+    h = {"x-cloudguard-key": key, "content-type": "application/json"}
+    now = time.time_ns()
+    # "web" calls "api" which queries the database: one trace, three spans, two services, recent
+    web = [_span(_tid(901), _sid(1), start=now - 30_000_000_000, ms=80)]
+    api_ = [_span(_tid(901), _sid(2), parent=_sid(1), start=now - 29_990_000_000, ms=60),
+            _span(_tid(901), _sid(3), parent=_sid(2), name="SELECT orders", kind=3, start=now - 29_980_000_000, ms=40, error=True,
+                  **{"db.system": "postgresql", "db.query.text": "select * from orders"})]
+    assert a.post("/v1/traces", headers=h, content=json.dumps(_payload(web, "web"))).status_code == 200
+    assert a.post("/v1/traces", headers=h, content=json.dumps(_payload(api_, "api"))).status_code == 200
+    # "batch" was last seen 30 minutes ago
+    old = [_span(_tid(902), _sid(9), start=now - 30 * 60 * 1_000_000_000, ms=5)]
+    assert a.post("/v1/traces", headers=h, content=json.dumps(_payload(old, "batch"))).status_code == 200
+
+    for m in (5, 10):
+        r = owner.get(f"/api/v1/apm/services?minutes={m}")
+        assert r.status_code == 200, r.text
+        items = {i["service"]: i for i in r.json()["items"]}
+        assert items["web"]["active"] is True and items["web"]["requests"] == 1 and len(items["web"]["spark"]["rpm"]) >= 12
+        assert items["batch"]["active"] is False and items["batch"]["requests"] == 0 and items["batch"]["last_seen"]
+    d = owner.get("/api/v1/apm/services/web?minutes=5").json()
+    assert d["bucket_seconds"] == 10
+    tr = owner.get("/api/v1/apm/traces?minutes=10").json()["items"]
+    t = next(i for i in tr if i["trace_id"] == _tid(901))
+    assert (t["span_count"], t["service_count"], t["error_spans"]) == (3, 2, 1)
+    assert [i["trace_id"] for i in owner.get("/api/v1/apm/traces?minutes=60&sort=slowest").json()["items"]][0] == _tid(901)
+    assert owner.get("/api/v1/apm/traces?minutes=60&sort=bogus").status_code == 422
+    assert owner.get("/api/v1/overview?minutes=5").status_code == 200
+    # only the trace's first span is listed, also when each service exports its own spans; a service filter finds traces it joined
+    assert sum(1 for i in tr if i["trace_id"] == _tid(901)) == 1 and t["service"] == "web"
+    via_api = owner.get("/api/v1/apm/traces?minutes=10&service=api").json()["items"]
+    assert [i["trace_id"] for i in via_api] == [_tid(901)]
+    series = owner.get("/api/v1/apm/services/web?minutes=15").json()["series"]
+    assert len(series) >= 60 and sum(x["requests"] for x in series) == 1 and series[0]["requests"] == 0

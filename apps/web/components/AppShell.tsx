@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, Bell as BellIcon, BookOpen, Boxes, Bug, ChevronDown, CreditCard, Gauge, Globe, LayoutDashboard, LayoutGrid, LogOut, LucideIcon, Menu,
-  Network, PhoneCall, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users, Wrench,
+  Network, PhoneCall, Waypoints, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users, Wrench,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
@@ -13,6 +13,13 @@ import { ago } from "@/lib/format";
 import { ThemeToggle, TimePicker } from "./prefs";
 import { useSession } from "./session";
 import { cx, Spinner } from "./ui";
+
+/** Pages that chart over time and so show the time range picker. */
+function usesTimeRange(path: string): boolean {
+  if (path === "/dashboard" || path === "/traces" || path === "/browser" || path.startsWith("/browser/")) return true;
+  if (path.startsWith("/servers/") || path.startsWith("/dashboards/")) return true;
+  return (path === "/apm" || path.startsWith("/apm/")) && !path.startsWith("/apm/setup");
+}
 
 type NavItem = { href: string; label: string; icon: LucideIcon };
 const NAV: { group?: string; items: NavItem[] }[] = [
@@ -24,6 +31,7 @@ const NAV: { group?: string; items: NavItem[] }[] = [
   ] },
   { group: "Applications", items: [
     { href: "/apm", label: "APM services", icon: Activity },
+    { href: "/traces", label: "Traces", icon: Waypoints },
     { href: "/apm/map", label: "Service map", icon: Network },
     { href: "/errors", label: "Errors", icon: Bug },
     { href: "/browser", label: "Browser (RUM)", icon: Globe },
@@ -229,8 +237,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const flat = nav.flatMap((g) => g.items);
   const allHrefs = flat.map((i) => i.href);
   // most specific match wins, so /apm/map does not also light up /apm
+  // the time range only matters on pages that chart over time
+  const timed = usesTimeRange(path);
   const active = (href: string) => {
-    const hit = path === href || path.startsWith(href + "/") || (href === "/apm" && path.startsWith("/traces"));
+    const hit = path === href || path.startsWith(href + "/");
     return hit && !allHrefs.some((h) => h !== href && h.startsWith(href + "/") && (path === h || path.startsWith(h + "/")));
   };
 
@@ -286,7 +296,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span className="hidden items-center gap-1.5 text-xs text-zinc-500 md:flex"><Gauge size={14} aria-hidden />{flat.find((n) => active(n.href))?.label || ""}</span>
           </div>
           <div className="flex items-center gap-1">
-            <TimePicker className="mr-2 hidden lg:flex" />
+            {timed && <TimePicker className="mr-2 hidden lg:flex" />}
             <button className={cx(iconBtn, "md:hidden")} aria-label="Search" onClick={() => setPalette(true)}><Search size={18} aria-hidden /></button>
             <ThemeToggle />
             <Bell />
@@ -299,7 +309,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             Please verify your email address. <button className="font-semibold underline" onClick={() => api("/auth/resend-verification", { method: "POST" })}>Resend link</button>
           </div>
         )}
-        <div className="border-b border-zinc-200 px-4 py-2 lg:hidden dark:border-zinc-800"><TimePicker className="w-fit" /></div>
+        {timed && <div className="overflow-x-auto border-b border-zinc-200 px-4 py-2 lg:hidden dark:border-zinc-800"><TimePicker className="w-fit" /></div>}
         <main className="mx-auto max-w-[1440px] px-4 py-6 md:px-6">{children}</main>
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} nav={flat} />

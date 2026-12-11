@@ -24,7 +24,7 @@ from ..models import ApmService, AppMetricPoint, Deployment, ErrorGroup, IngestK
 from ..security import new_token, token_hash
 
 router = APIRouter(tags=["apm"])
-WINDOWS = (15, 60, 180, 360, 720, 1440, 4320, 10080)
+WINDOWS = (5, 10, 15, 60, 180, 360, 720, 1440, 4320, 10080)
 
 
 class IngestKeyIn(BaseModel):
@@ -269,7 +269,8 @@ def _window(minutes: int) -> tuple[datetime, datetime, int]:
     if minutes not in WINDOWS:
         raise HTTPException(status_code=422, detail=f"minutes must be one of {WINDOWS}")
     end = utcnow()
-    return end - timedelta(minutes=minutes), end, max(60, minutes * 60 // 60)
+    # about 60 buckets per window; 10-second buckets for the live (5 and 10 minute) views
+    return end - timedelta(minutes=minutes), end, max(10, minutes)
 
 
 def _stats_cols():
@@ -312,9 +313,46 @@ def services(minutes: int = 60, ctx: OrgCtx = Depends(org_ctx), db: Session = De
     open_errors = dict(db.execute(select(ErrorGroup.service, func.count()).where(ErrorGroup.organization_id == ctx.org_id, ErrorGroup.status == "open")
                                   .group_by(ErrorGroup.service)).all())
     has_any = db.scalar(select(Span.id).where(Span.organization_id == ctx.org_id).limit(1)) is not None
-    return {"minutes": minutes, "has_data": has_any,
-            "items": [{"service": r.service, **_stats(r, minutes), "apdex": _apdex(r), "last_seen": r.last_seen, "open_errors": open_errors.get(r.service, 0),
-                       "language": r.language, "version": r.version, "environment": r.environment} for r in rows]}
+    # small trend per service: requests and average duration per bucket (12 buckets across the window)
+    step = max(10, minutes * 60 // 12)
+    b = func.date_bin(timedelta(seconds=step), Span.start_ts, datetime(2000, 1, 1, tzinfo=timezone.utc)).label("b")
+    trend: dict[str, dict] = {}
+    for svc, bt, n, avg in db.execute(select(Span.service, b, func.count(), func.avg(Span.duration_ms))
+                                      .where(Span.organization_id == ctx.org_id, Span.is_root.is_(True), Span.start_ts >= start)
+                                      .group_by(Span.service, b)).all():
+        trend.setdefault(svc, {})[bt] = (n, avg)
+    first = datetime(2000, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=((start - datetime(2000, 1, 1, tzinfo=timezone.utc)).total_seconds() // step) * step)
+    slots = [first + timedelta(seconds=step * i) for i in range(int((end - first).total_seconds() // step) + 1)]
+
+    def spark(svc):
+        t = trend.get(svc, {})
+        return {"rpm": [round(t[x][0] * 60 / step, 2) if x in t else 0 for x in slots], "avg_ms": [round(t[x][1], 1) if x in t else None for x in slots]}
+
+    items = [{"service": r.service, **_stats(r, minutes), "apdex": _apdex(r), "last_seen": r.last_seen, "open_errors": open_errors.get(r.service, 0),
+              "language": r.language, "version": r.version, "environment": r.environment, "active": True, "spark": spark(r.service)} for r in rows]
+    # services seen this week but quiet in this window stay listed, so a short window never looks empty
+    seen = {r.service for r in rows}
+    for reg in db.scalars(select(ApmService).where(ApmService.organization_id == ctx.org_id, ApmService.last_seen_at >= end - timedelta(days=7))
+                          .order_by(ApmService.name)).all():
+        if reg.name not in seen:
+            items.append({"service": reg.name, "requests": 0, "errors": 0, "error_rate": 0.0, "throughput_rpm": 0, "p50_ms": None, "p95_ms": None,
+                          "avg_ms": None, "apdex": None, "last_seen": reg.last_seen_at, "open_errors": open_errors.get(reg.name, 0),
+                          "language": reg.language, "version": reg.version, "environment": reg.environment, "active": False, "spark": None})
+    return {"minutes": minutes, "has_data": has_any, "items": items}
+
+
+def _filled(series, start: datetime, end: datetime, bucket: int) -> list[dict]:
+    """Request series with every bucket present: a quiet minute is 0 requests, not a gap in the throughput chart."""
+    epoch = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    have = {r.bucket: r for r in series}
+    t = epoch + timedelta(seconds=((start - epoch).total_seconds() // bucket) * bucket)
+    out = []
+    while t <= end:
+        r = have.get(t)
+        out.append({"t": t, "requests": r.requests, "errors": r.errors, "p50_ms": round(r.p50 or 0, 1), "p95_ms": round(r.p95 or 0, 1), "apdex": _apdex(r)}
+                   if r else {"t": t, "requests": 0, "errors": 0, "p50_ms": None, "p95_ms": None, "apdex": None})
+        t += timedelta(seconds=bucket)
+    return out
 
 
 @router.get("/api/v1/apm/services/{service}")
@@ -371,8 +409,7 @@ def service_detail(service: str, minutes: int = 60, ctx: OrgCtx = Depends(org_ct
                        "p95_ms": round(r.p95 or 0, 1), "errors": r.errors} for r in ext],
         "instances": [{"host": r.host_name, "version": r.service_version, "requests": r.n, "last_seen": r.last} for r in hosts],
         "endpoints": [{"endpoint": r.endpoint, **_stats(r, minutes)} for r in eps],
-        "series": [{"t": r.bucket, "requests": r.requests, "errors": r.errors, "p50_ms": round(r.p50 or 0, 1), "p95_ms": round(r.p95 or 0, 1),
-                    "apdex": _apdex(r)} for r in series],
+        "series": _filled(series, start, end, bucket),
         "db_queries": [{"system": r.db_system, "statement": r.db_statement, "calls": r.calls, "avg_ms": round(r.avg, 1), "p95_ms": round(r.p95, 1),
                         "max_ms": round(r.max, 1), "total_ms": round(r.total, 1)} for r in q],
         "recent_traces": [_root_out(s) for s in recent], "slowest_traces": [_root_out(s) for s in slow],
@@ -388,12 +425,20 @@ def _root_out(s: Span) -> dict:
 @router.get("/api/v1/apm/traces")
 def search_traces(
     service: str | None = None, min_ms: float | None = Query(None, ge=0), error: bool | None = None, q: str | None = Query(None, max_length=200),
-    minutes: int = 60, limit: int = Query(50, ge=1, le=200), ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db),
+    minutes: int = 60, limit: int = Query(50, ge=1, le=500), sort: Literal["recent", "slowest"] = "recent",
+    ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db),
 ):
+    """Traces (by their root span) with span, service and error counts, newest or slowest first."""
     start, _, _ = _window(minutes)
-    cond = [Span.organization_id == ctx.org_id, Span.is_root.is_(True), Span.start_ts >= start]
+    # the trace's first span: no parent, or a parent that never reached CloudGuard (an uninstrumented caller)
+    parent = aliased(Span)
+    has_parent = select(parent.id).where(parent.organization_id == Span.organization_id, parent.trace_id == Span.trace_id,
+                                         parent.span_id == Span.parent_span_id).exists()
+    cond = [Span.organization_id == ctx.org_id, Span.is_root.is_(True), Span.start_ts >= start, ~has_parent]
     if service:
-        cond.append(Span.service == service)
+        # a service's traces include those it took part in, not only those it started
+        member = aliased(Span)
+        cond.append(Span.trace_id.in_(select(member.trace_id).where(member.organization_id == ctx.org_id, member.service == service, member.start_ts >= start)))
     if min_ms is not None:
         cond.append(Span.duration_ms >= min_ms)
     if error is not None:
@@ -401,8 +446,16 @@ def search_traces(
     if q:
         esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         cond.append(Span.name.ilike(f"%{esc}%", escape="\\") | Span.http_route.ilike(f"%{esc}%", escape="\\") | (Span.trace_id == q.lower()))
-    rows = db.scalars(select(Span).where(*cond).order_by(Span.start_ts.desc()).limit(limit)).all()
-    return {"items": [_root_out(s) for s in rows]}
+    order = Span.duration_ms.desc() if sort == "slowest" else Span.start_ts.desc()
+    rows = db.scalars(select(Span).where(*cond).order_by(order).limit(limit)).all()
+    counts = {}
+    if rows:
+        counts = {t: (n, sv, e) for t, n, sv, e in db.execute(
+            select(Span.trace_id, func.count(), func.count(func.distinct(Span.service)), func.count().filter(Span.error.is_(True)))
+            .where(Span.organization_id == ctx.org_id, Span.trace_id.in_({r.trace_id for r in rows}), Span.start_ts >= start - timedelta(hours=1))
+            .group_by(Span.trace_id)).all()}
+    return {"items": [{**_root_out(s), "span_count": counts.get(s.trace_id, (1, 1, 0))[0], "service_count": counts.get(s.trace_id, (1, 1, 0))[1],
+                       "error_spans": counts.get(s.trace_id, (1, 1, 0))[2]} for s in rows]}
 
 
 @router.get("/api/v1/apm/traces/{trace_id}")
@@ -546,6 +599,7 @@ def app_metrics(service: str | None = None, name: str | None = Query(None, max_l
                 ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     """Without `name`: the metric names received. With `name`: the series (average per bucket)."""
     start, _, bucket = _window(minutes)
+    bucket = max(60, bucket)
     cond = [AppMetricPoint.organization_id == ctx.org_id, AppMetricPoint.ts >= start]
     if service:
         cond.append(AppMetricPoint.service == service)
@@ -565,6 +619,7 @@ def app_metrics(service: str | None = None, name: str | None = Query(None, max_l
 def service_runtime(service: str, minutes: int = 60, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     """Process and runtime charts (CPU, memory, GC, threads, exceptions) from the service's OTLP metrics, plus every other metric name."""
     start, _, bucket = _window(minutes)
+    bucket = max(60, bucket)  # SDKs export metrics about once a minute
     names = db.execute(select(AppMetricPoint.name, func.max(AppMetricPoint.unit), func.max(AppMetricPoint.kind))
                        .where(AppMetricPoint.organization_id == ctx.org_id, AppMetricPoint.service == service, AppMetricPoint.ts >= start)
                        .group_by(AppMetricPoint.name).order_by(AppMetricPoint.name).limit(1000)).all()
@@ -578,5 +633,6 @@ def service_metric(service: str, name: str = Query(..., max_length=200), split: 
                    ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     """Any one metric of the service: gauges averaged per bucket, counters as a rate per second; `split` groups by an attribute."""
     start, _, bucket = _window(minutes)
+    bucket = max(60, bucket)
     data = runtime_charts.series(db, ctx.org_id, service, name, start, bucket, 1, (split,) if split else ())
     return {"name": name, "bucket_seconds": bucket, "series": [{"name": k or name, "points": v} for k, v in sorted(data.items())]}

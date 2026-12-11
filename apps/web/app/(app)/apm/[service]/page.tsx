@@ -54,8 +54,8 @@ export default function ServiceDetail() {
   const p = useParams<{ service: string }>();
   const service = decodeParam(p.service);
   const { tz, can } = useSession();
-  const { minutes } = useTimeRange();
-  const s = useApi<any>(`/apm/services/${encodeURIComponent(service)}?minutes=${minutes}`, 30000);
+  const { minutes, poll } = useTimeRange();
+  const s = useApi<any>(`/apm/services/${encodeURIComponent(service)}?minutes=${minutes}`, poll);
   const [tab, setTab] = useState<"recent" | "slowest">("recent");
   if (s.loading && !s.data) return <Spinner />;
   if (s.error) return <ErrorBox error={s.error} retry={s.reload} />;
@@ -70,7 +70,7 @@ export default function ServiceDetail() {
     <>
       <PageHeader crumbs={[{ href: "/apm", label: "APM" }, { label: service }]} title={service}
         subtitle={<span className="flex flex-wrap gap-2">{d.language && <Pill>{d.language}</Pill>}{d.version && <Pill>v{d.version}</Pill>}{d.environment && <Pill>{d.environment}</Pill>}</span>}
-        actions={<Link className="text-sm text-brand hover:underline" href="/apm/map">Service map</Link>} />
+        actions={<div className="flex gap-4 text-sm"><Link className="text-brand hover:underline" href={`/traces?service=${encodeURIComponent(service)}`}>All traces</Link><Link className="text-brand hover:underline" href="/apm/map">Service map</Link></div>} />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         <Stat label="Apdex" value={sum.apdex != null ? sum.apdex.toFixed(2) : "—"} tone={apdexTone(sum.apdex) as any} sub={`T = ${d.settings.apdex_t_ms} ms`} />
         <Stat label="Throughput" value={`${sum.throughput_rpm} rpm`} sub={`${sum.requests.toLocaleString()} requests`} />
