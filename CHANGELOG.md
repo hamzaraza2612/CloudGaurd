@@ -20,6 +20,9 @@
 - APM services list: throughput and response-time sparklines, health dot, and services quiet in the chosen range stay
   listed (greyed, with when they were last seen) instead of "No requests".
 - Quiet minutes are 0 in throughput charts, not gaps.
+- Trace page: when no log line carries the trace id, it shows what the trace's services logged a few seconds around
+  the request (OTLP logs of the service and the output of the container named like it, e.g. `CMSPortal`), marked as
+  "at the same time". Title shows the path (`GET /`), "1 span".
 
 ## 0.6.0 — 2026-12-06
 - **Lighter agent (0.4)**: keeps one HTTPS connection open (was a TLS handshake for every request), faster log

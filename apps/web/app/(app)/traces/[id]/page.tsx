@@ -27,9 +27,9 @@ export default function Trace() {
   return (
     <>
       <PageHeader crumbs={[{ href: "/traces", label: "Traces" }, ...(root ? [{ href: `/apm/${encodeURIComponent(root.service)}`, label: root.service }] : []), { label: "Trace" }]}
-        title={root ? root.name : "Trace"} subtitle={<span className="font-mono">{d.trace_id}</span>} />
+        title={root ? (root.http_method && root.http_route && !root.name.includes(" ") ? `${root.http_method} ${root.http_route}` : root.name) : "Trace"} subtitle={<span className="font-mono">{d.trace_id}</span>} />
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
-        <Pill>{ms(d.duration_ms)}</Pill><Pill>{d.span_count} spans</Pill>{d.error ? <Pill tone="red">Has errors</Pill> : <Pill tone="green">OK</Pill>}
+        <Pill>{ms(d.duration_ms)}</Pill><Pill>{d.span_count} {d.span_count === 1 ? "span" : "spans"}</Pill>{d.error ? <Pill tone="red">Has errors</Pill> : <Pill tone="green">OK</Pill>}
         <span className="text-zinc-500">{dt(d.start, tz)}</span>
         {d.services.map((s: string) => <span key={s} className="flex items-center gap-1"><span className={cx("h-2.5 w-2.5 rounded-sm", color(s))} />{s}</span>)}
       </div>
@@ -69,7 +69,17 @@ export default function Trace() {
           )}
         </Card>
       </div>
-      <Card className="mt-4" title={`Logs in this trace${d.logs?.length ? ` (${d.logs.length})` : ""}`}><LogLines logs={d.logs || []} tz={tz} onSpan={setSel} /></Card>
+      {d.logs?.length || !d.nearby_logs?.length ? (
+        <Card className="mt-4" title={`Logs in this trace${d.logs?.length ? ` (${d.logs.length})` : ""}`}><LogLines logs={d.logs || []} tz={tz} onSpan={setSel} /></Card>
+      ) : (
+        <Card className="mt-4" title={`Logs at the same time (${d.nearby_logs.length})`}>
+          <p className="mb-2 text-sm text-zinc-500">
+            No log line carries this trace&apos;s ID, so these are the lines {d.services.join(", ")} wrote a few seconds around the request
+            (its container output and OTLP logs). They may belong to other requests running at the same moment.
+          </p>
+          <LogLines logs={d.nearby_logs} tz={tz} />
+        </Card>
+      )}
     </>
   );
 }

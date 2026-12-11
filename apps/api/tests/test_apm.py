@@ -362,3 +362,38 @@ def test_live_stream_announces_new_spans(owner, monkeypatch):
     with other.stream("GET", "/api/v1/apm/live") as r:
         assert "event: spans" not in "".join(r.iter_text())
     assert new_client().get("/api/v1/apm/live").status_code == 401
+
+
+def test_trace_page_shows_nearby_logs_without_trace_id(owner):
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from cloudguard.db import session_factory
+    from cloudguard.models import Container, LogLine
+    from tests.conftest import enroll
+
+    key = _key(owner)
+    a = new_client()
+    h = {"x-cloudguard-key": key, "content-type": "application/json"}
+    t0 = time.time_ns() - 10_000_000_000
+    assert a.post("/v1/traces", headers=h, content=json.dumps(_payload([_span(_tid(960), _sid(1), start=t0, ms=20)], "cmsportal"))).status_code == 200
+    # an OTLP log of the service without a trace id, and the stdout of a container named like it
+    logs = {"resourceLogs": [{"resource": {"attributes": [_kv("service.name", "cmsportal")]}, "scopeLogs": [{"logRecords": [
+        {"timeUnixNano": str(t0 + 5_000_000), "severityNumber": 9, "body": {"stringValue": "rendering home page"}}]}]}]}
+    assert a.post("/v1/logs", headers=h, content=json.dumps(logs)).status_code == 200
+    sid, _ = enroll(owner, "dev-techbey")
+    with session_factory()() as db:
+        from cloudguard.models import Server
+        srv = db.get(Server, _uuid.UUID(sid))
+        c = Container(organization_id=srv.organization_id, server_id=srv.id, docker_id="d" * 64, name="CMSPortal", state="running")
+        other = Container(organization_id=srv.organization_id, server_id=srv.id, docker_id="e" * 64, name="redis", state="running")
+        db.add_all([c, other])
+        db.flush()
+        at = datetime.fromtimestamp(t0 / 1e9, timezone.utc)
+        db.add_all([LogLine(organization_id=srv.organization_id, server_id=srv.id, container_id=c.id, ts=at, stream="stdout", message="GET / 200"),
+                    LogLine(organization_id=srv.organization_id, server_id=srv.id, container_id=other.id, ts=at, stream="stdout", message="redis noise")])
+        db.commit()
+    tr = owner.get(f"/api/v1/apm/traces/{_tid(960)}").json()
+    assert tr["logs"] == []
+    got = {(l["service"], l["message"]) for l in tr["nearby_logs"]}
+    assert got == {("cmsportal", "rendering home page"), ("CMSPortal", "GET / 200")}

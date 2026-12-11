@@ -37,6 +37,14 @@ and **OTLP/gRPC** on port 4317.
 - **App metrics** (OTLP metrics) in the `Metric` source of the query language and dashboards.
 - **Alerts**: *App error rate above %*, *App p95 latency above ms*, and **anomaly** rules on p95, error rate or throughput.
 
+## Logs on the trace page
+
+A log line is linked to a trace when it carries the trace id: OTLP logs written while the request runs (in .NET, any
+`ILogger` call inside the request; the auto-instrumentation sends them by default) or JSON log lines with a
+`trace_id` field. If a request logs nothing, often because `appsettings.json` sets `Microsoft.AspNetCore` to
+`Warning`, the trace page shows instead what the service and its container (same name, case ignored) logged a few
+seconds before and after, labelled as "at the same time".
+
 ## Live view
 
 Pick **Live** in the time range picker on APM, Traces or the service map. The page keeps a server-sent event stream

@@ -23,7 +23,7 @@ from .. import apm, audit, ratelimit, runtime_charts
 from ..config import get_settings
 from ..db import get_db, session_factory, utcnow
 from ..deps import OrgCtx, not_found, org_ctx, require
-from ..models import ApmService, AppMetricPoint, Deployment, ErrorGroup, IngestKey, LogLine, Span
+from ..models import ApmService, AppMetricPoint, Container, Deployment, ErrorGroup, IngestKey, LogLine, Span
 from ..security import new_token, token_hash
 
 router = APIRouter(tags=["apm"])
@@ -486,7 +486,8 @@ def trace(trace_id: str, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(g
     return {
         "trace_id": trace_id.lower(), "start": t0, "duration_ms": round((end - t0).total_seconds() * 1000, 3),
         "services": sorted({s.service for s in spans}), "error": any(s.error for s in spans), "span_count": len(spans),
-        "logs": _trace_logs(db, ctx.org_id, trace_id.lower(), t0),
+        "logs": (logs := _trace_logs(db, ctx.org_id, trace_id.lower(), t0)),
+        "nearby_logs": [] if logs else _nearby_logs(db, ctx.org_id, sorted({s.service for s in spans}), t0, end),
         "spans": [{"span_id": s.span_id, "parent_span_id": s.parent_span_id, "depth": d, "service": s.service, "name": s.name, "kind": s.kind,
                    "offset_ms": round((s.start_ts - t0).total_seconds() * 1000, 3), "duration_ms": s.duration_ms, "error": s.error,
                    "status_message": s.status_message, "http_method": s.http_method, "http_route": s.http_route, "http_status": s.http_status,
@@ -546,6 +547,21 @@ def _trace_logs(db: Session, org_id, trace_id: str, around: datetime) -> list[di
                                             LogLine.ts >= around - timedelta(hours=1), LogLine.ts <= around + timedelta(hours=1))
                       .order_by(LogLine.ts, LogLine.id).limit(500)).all()
     return [{"ts": r.ts, "level": r.level, "message": r.message, "span_id": r.span_id, "service": r.service} for r in rows]
+
+
+def _nearby_logs(db: Session, org_id, services: list[str], start: datetime, end: datetime) -> list[dict]:
+    """When no line carries the trace id: what the trace's services logged at the same moment. That is OTLP logs of those
+    services, and the stdout of containers named like them (CMSPortal for the service cmsportal), a few seconds either side."""
+    lo, hi = start - timedelta(seconds=5), end + timedelta(seconds=5)
+    names = [n.lower() for n in services][:20]
+    containers = {c.id: c.name for c in db.scalars(select(Container).where(
+        Container.organization_id == org_id, func.lower(func.ltrim(Container.name, "/")).in_(names))).all()}
+    cond = LogLine.service.in_(services)
+    if containers:
+        cond = cond | LogLine.container_id.in_(containers)
+    rows = db.scalars(select(LogLine).where(LogLine.organization_id == org_id, LogLine.ts >= lo, LogLine.ts <= hi, cond)
+                      .order_by(LogLine.ts, LogLine.id).limit(200)).all()
+    return [{"ts": r.ts, "level": r.level, "message": r.message, "span_id": None, "service": r.service or containers.get(r.container_id)} for r in rows]
 
 
 @router.patch("/api/v1/apm/services/{service}/settings")

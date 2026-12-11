@@ -8,7 +8,7 @@ const LEVEL: Record<string, string> = { error: "text-red-600 dark:text-red-400",
 /** Log lines linked to a trace (OTLP logs or agent logs that carry a trace_id). */
 export function LogLines({ logs, tz, onSpan }: { logs: { ts: string; level?: string | null; message: string; span_id?: string | null; service?: string | null }[]; tz: string; onSpan?: (id: string) => void }) {
   if (!logs?.length) {
-    return <p className="text-sm text-zinc-500">No log lines carry this trace id. Send logs over OTLP, or include <code>trace_id</code> in JSON log lines, to see them here.</p>;
+    return <p className="text-sm text-zinc-500">No log lines from this request. The app logs nothing during it, or its log level filters the lines out (ASP.NET Core apps often set <code>Microsoft.AspNetCore</code> to <code>Warning</code>). Lines your code writes with <code>ILogger</code> while handling the request appear here, linked to the trace.</p>;
   }
   return (
     <div className="max-h-96 overflow-auto rounded-lg bg-zinc-50 p-2 font-mono text-xs leading-5 dark:bg-zinc-950">

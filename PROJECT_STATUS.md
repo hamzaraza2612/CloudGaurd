@@ -60,7 +60,7 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
   and `main` is merged into it to take new features.
 
 ## Test results
-- 0.6.1: API 93 passed (adds the live stream, org isolation included) (adds .NET runtime charts with two pods and counter rates; 5/10-minute windows, quiet services,
+- 0.6.1: API 94 passed (adds the live stream, org isolation included; nearby logs on the trace page) (adds .NET runtime charts with two pods and counter rates; 5/10-minute windows, quiet services,
   trace roots across separately exported services, service filter, zero-filled series), agent 12 passed, web lint and
   typecheck OK; service page, Traces (1h and Live), APM list checked in the browser with .NET-shaped data, 390 px
   without horizontal scroll, no console errors.
