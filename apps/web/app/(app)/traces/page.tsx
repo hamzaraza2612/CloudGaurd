@@ -3,11 +3,11 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
-import { useTimeRange } from "@/components/prefs";
+import { LiveBadge, useTimeRange } from "@/components/prefs";
 import { useSession } from "@/components/session";
 import { Button, Card, ErrorBox, Input, PageHeader, Pill, Select, Spinner, Stat, Table, cx } from "@/components/ui";
 import { ago, dt } from "@/lib/format";
-import { useApi } from "@/lib/hooks";
+import { useApi, useLiveStream } from "@/lib/hooks";
 import { ms } from "@/lib/apm";
 
 type T = {
@@ -90,6 +90,7 @@ function Traces() {
   if (minMs) params.set("min_ms", minMs);
   if (q) params.set("q", q);
   const r = useApi<{ items: T[] }>(`/apm/traces?${params}`, poll);
+  const stream = useLiveStream(live, r.reload, service || undefined);
   useEffect(() => {
     const u = new URLSearchParams();
     if (service) u.set("service", service);
@@ -108,7 +109,7 @@ function Traces() {
   return (
     <>
       <PageHeader title="Traces" subtitle="Every request your instrumented apps handled, with the full path through services, databases and external calls."
-        actions={live ? <span className="flex items-center gap-2 text-sm text-red-600"><span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />Live · refreshing every 10 s</span> : undefined} />
+        actions={live ? <LiveBadge {...stream} /> : undefined} />
       <Card>
         <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => { e.preventDefault(); setQ(text.trim()); }}>
           <label className="grid gap-1 text-xs font-medium text-zinc-500">Service

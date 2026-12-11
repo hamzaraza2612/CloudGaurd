@@ -1,21 +1,22 @@
 "use client";
 
 import Link from "next/link";
-import { useTimeRange } from "@/components/prefs";
+import { LiveBadge, useTimeRange } from "@/components/prefs";
 import { Spark } from "@/components/Spark";
 import { Card, Empty, ErrorBox, LinkButton, PageHeader, Pill, Spinner, Table } from "@/components/ui";
 import { ago } from "@/lib/format";
-import { useApi } from "@/lib/hooks";
+import { useApi, useLiveStream } from "@/lib/hooks";
 import { ms } from "@/lib/apm";
 
 export default function Apm() {
-  const { minutes, poll } = useTimeRange();
+  const { minutes, poll, live } = useTimeRange();
   const s = useApi<any>(`/apm/services?minutes=${minutes}`, poll);
+  const stream = useLiveStream(live, s.reload);
   const win = minutes >= 60 ? `${minutes / 60} h` : `${minutes} min`;
   return (
     <>
       <PageHeader title="Application performance" subtitle="Requests, errors and latency for every service that sends OpenTelemetry traces."
-        actions={<><LinkButton variant="secondary" href="/traces">Traces</LinkButton><LinkButton variant="secondary" href="/apm/map">Service map</LinkButton><LinkButton variant="secondary" href="/errors">Errors inbox</LinkButton><LinkButton href="/apm/setup">Connect an app</LinkButton></>} />
+        actions={<>{live && <LiveBadge {...stream} />}<LinkButton variant="secondary" href="/traces">Traces</LinkButton><LinkButton variant="secondary" href="/apm/map">Service map</LinkButton><LinkButton variant="secondary" href="/errors">Errors inbox</LinkButton><LinkButton href="/apm/setup">Connect an app</LinkButton></>} />
       {s.loading && !s.data ? <Spinner /> : s.error ? <ErrorBox error={s.error} retry={s.reload} /> : !s.data.has_data ? (
         <Empty title="No traces yet" action={<LinkButton href="/apm/setup">Connect your first app</LinkButton>}>
           Add the OpenTelemetry SDK to your app (Python, Node.js, Java, Go, .NET, PHP, Ruby) and point it at CloudGuard with an ingest key. You&apos;ll see each endpoint&apos;s speed, slow database queries and every exception with its trace.

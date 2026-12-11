@@ -14,8 +14,9 @@
 - **Traces page** in the sidebar: filters (service, errors, slower than, endpoint or trace ID), duration-over-time
   scatter (click a dot to open the trace), list with span and service counts, newest or slowest first. Only the first
   span of each trace is listed, also when every service exports its own spans; a service filter finds traces it joined.
-- **Live**, 5m and 10m ranges (10-second buckets); Live refreshes every 10 seconds. The time picker only shows on pages
-  that chart over time.
+- **Live**, 5m and 10m ranges (10-second buckets). Live is pushed from the server (server-sent events,
+  `GET /api/v1/apm/live`): APM, Traces and the service map refresh within about a second of new spans arriving.
+  The time picker only shows on pages that chart over time.
 - APM services list: throughput and response-time sparklines, health dot, and services quiet in the chosen range stay
   listed (greyed, with when they were last seen) instead of "No requests".
 - Quiet minutes are 0 in throughput charts, not gaps.

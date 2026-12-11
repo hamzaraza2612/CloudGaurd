@@ -5,12 +5,12 @@ import { useParams } from "next/navigation";
 import { useState } from "react";
 import { ApmRuntime } from "@/components/ApmRuntime";
 import { BarList, TimeChart } from "@/components/Chart";
-import { useTimeRange } from "@/components/prefs";
+import { LiveBadge, useTimeRange } from "@/components/prefs";
 import { Button, Card, ErrorBox, Input, PageHeader, Pill, Spinner, Stat, Table } from "@/components/ui";
 import { useSession } from "@/components/session";
 import { api } from "@/lib/api";
 import { ago, dt } from "@/lib/format";
-import { useApi } from "@/lib/hooks";
+import { useApi, useLiveStream } from "@/lib/hooks";
 import { decodeParam, ms } from "@/lib/apm";
 
 const LAYERS: [string, string, string][] = [["app", "Application code", "#4f8cff"], ["db", "Database", "#c084fc"], ["cache", "Cache", "#2dd4bf"], ["external", "External calls", "#f5b25b"], ["messaging", "Messaging", "#f472b6"]];
@@ -54,8 +54,9 @@ export default function ServiceDetail() {
   const p = useParams<{ service: string }>();
   const service = decodeParam(p.service);
   const { tz, can } = useSession();
-  const { minutes, poll } = useTimeRange();
+  const { minutes, poll, live } = useTimeRange();
   const s = useApi<any>(`/apm/services/${encodeURIComponent(service)}?minutes=${minutes}`, poll);
+  const stream = useLiveStream(live, s.reload, service);
   const [tab, setTab] = useState<"recent" | "slowest">("recent");
   if (s.loading && !s.data) return <Spinner />;
   if (s.error) return <ErrorBox error={s.error} retry={s.reload} />;
@@ -70,7 +71,7 @@ export default function ServiceDetail() {
     <>
       <PageHeader crumbs={[{ href: "/apm", label: "APM" }, { label: service }]} title={service}
         subtitle={<span className="flex flex-wrap gap-2">{d.language && <Pill>{d.language}</Pill>}{d.version && <Pill>v{d.version}</Pill>}{d.environment && <Pill>{d.environment}</Pill>}</span>}
-        actions={<div className="flex gap-4 text-sm"><Link className="text-brand hover:underline" href={`/traces?service=${encodeURIComponent(service)}`}>All traces</Link><Link className="text-brand hover:underline" href="/apm/map">Service map</Link></div>} />
+        actions={<div className="flex items-center gap-4 text-sm">{live && <LiveBadge {...stream} />}<Link className="text-brand hover:underline" href={`/traces?service=${encodeURIComponent(service)}`}>All traces</Link><Link className="text-brand hover:underline" href="/apm/map">Service map</Link></div>} />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         <Stat label="Apdex" value={sum.apdex != null ? sum.apdex.toFixed(2) : "—"} tone={apdexTone(sum.apdex) as any} sub={`T = ${d.settings.apdex_t_ms} ms`} />
         <Stat label="Throughput" value={`${sum.throughput_rpm} rpm`} sub={`${sum.requests.toLocaleString()} requests`} />

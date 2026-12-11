@@ -337,3 +337,28 @@ def test_short_windows_idle_services_and_trace_list(owner):
     assert [i["trace_id"] for i in via_api] == [_tid(901)]
     series = owner.get("/api/v1/apm/services/web?minutes=15").json()["series"]
     assert len(series) >= 60 and sum(x["requests"] for x in series) == 1 and series[0]["requests"] == 0
+
+
+def test_live_stream_announces_new_spans(owner, monkeypatch):
+    from cloudguard.routers import apm as apm_router
+
+    key = _key(owner)
+    a = new_client()
+    h = {"x-cloudguard-key": key, "content-type": "application/json"}
+    assert a.post("/v1/traces", headers=h, content=json.dumps(_payload([_span(_tid(950), _sid(1))], "live-svc"))).status_code == 200
+    # start from "no spans seen" and end the stream quickly
+    monkeypatch.setattr(apm_router, "_top_span_id", lambda: 0)
+    monkeypatch.setattr(apm_router, "LIVE_TICK", 0.05)
+    monkeypatch.setattr(apm_router, "LIVE_MAX", 0.3)
+    with owner.stream("GET", "/api/v1/apm/live?service=live-svc") as r:
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+        assert r.headers["x-accel-buffering"] == "no"
+        body = "".join(r.iter_text())
+    assert "event: ready" in body and "event: spans" in body
+    data = json.loads(body.split("event: spans\ndata: ")[1].split("\n")[0])
+    assert data == {"count": 1, "services": ["live-svc"]}
+    # other organizations' spans never show up
+    other = signup("Other org")
+    with other.stream("GET", "/api/v1/apm/live") as r:
+        assert "event: spans" not in "".join(r.iter_text())
+    assert new_client().get("/api/v1/apm/live").status_code == 401

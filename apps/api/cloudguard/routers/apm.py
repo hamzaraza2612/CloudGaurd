@@ -1,5 +1,7 @@
 """APM: ingest keys, the OTLP/HTTP trace receiver, and the services / traces / errors read API."""
 
+import asyncio
+import json
 import re
 import uuid
 import zlib
@@ -8,6 +10,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest, ExportLogsServiceResponse
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest, ExportMetricsServiceResponse
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest, ExportTraceServiceResponse
@@ -636,3 +639,50 @@ def service_metric(service: str, name: str = Query(..., max_length=200), split: 
     bucket = max(60, bucket)
     data = runtime_charts.series(db, ctx.org_id, service, name, start, bucket, 1, (split,) if split else ())
     return {"name": name, "bucket_seconds": bucket, "series": [{"name": k or name, "points": v} for k, v in sorted(data.items())]}
+
+
+LIVE_TICK = 0.5  # seconds between checks for new spans
+LIVE_MAX = 30 * 60  # a stream ends after this; the browser reconnects on its own
+
+
+def _new_spans(org_id, after: int, service: str | None) -> tuple[int, int, list[str]]:
+    """Spans stored after id `after`: (newest id, how many, services)."""
+    with session_factory()() as db:
+        cond = [Span.id > after, Span.organization_id == org_id]
+        if service:
+            cond.append(Span.service == service)
+        rows = db.execute(select(func.max(Span.id), func.count(), func.array_agg(func.distinct(Span.service))).where(*cond)).one()
+        return (rows[0] or after), rows[1], [s for s in (rows[2] or []) if s]
+
+
+def _top_span_id() -> int:
+    with session_factory()() as db:
+        return db.scalar(select(func.max(Span.id))) or 0
+
+
+@router.get("/api/v1/apm/live")
+async def live_stream(request: Request, service: str | None = Query(None, max_length=120), ctx: OrgCtx = Depends(org_ctx),
+                      db: Session = Depends(get_db)):
+    """Server-sent events: a `spans` event within about a second of new spans arriving, so Live views refresh at once."""
+    org_id = ctx.org_id
+    db.close()  # the stream must not hold a database connection while it waits
+
+    async def gen():
+        last = await run_in_threadpool(_top_span_id)
+        yield "retry: 2000\n\nevent: ready\ndata: {}\n\n"
+        waited = idle = 0.0
+        while waited < LIVE_MAX and not await request.is_disconnected():
+            await asyncio.sleep(LIVE_TICK)
+            waited += LIVE_TICK
+            idle += LIVE_TICK
+            newest, n, svcs = await run_in_threadpool(_new_spans, org_id, last, service)
+            if n:
+                last, idle = newest, 0.0
+                yield f"event: spans\ndata: {json.dumps({'count': n, 'services': svcs})}\n\n"
+            elif idle >= 15:
+                idle = 0.0
+                yield ": keep-alive\n\n"  # keeps proxies from closing a quiet stream
+
+    # X-Accel-Buffering stops nginx (ours and any proxy in front) from holding events back
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"cache-control": "no-cache", "x-accel-buffering": "no", "connection": "keep-alive"})

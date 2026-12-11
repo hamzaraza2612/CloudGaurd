@@ -2,9 +2,9 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { useTimeRange } from "@/components/prefs";
+import { LiveBadge, useTimeRange } from "@/components/prefs";
 import { Card, Empty, ErrorBox, LinkButton, PageHeader, Spinner } from "@/components/ui";
-import { useApi } from "@/lib/hooks";
+import { useApi, useLiveStream } from "@/lib/hooks";
 import { ms } from "@/lib/apm";
 
 type Node = { id: string; type: string; error_rate?: number; throughput_rpm?: number; p95_ms?: number; apdex?: number | null };
@@ -44,8 +44,9 @@ function layout(nodes: Node[], edges: Edge[]) {
 }
 
 export default function ServiceMap() {
-  const { minutes, poll } = useTimeRange();
+  const { minutes, poll, live } = useTimeRange();
   const m = useApi<{ nodes: Node[]; edges: Edge[] }>(`/apm/map?minutes=${minutes}`, poll);
+  const stream = useLiveStream(live, m.reload);
   const [focus, setFocus] = useState<string | null>(null);
   if (m.loading && !m.data) return <Spinner />;
   if (m.error) return <ErrorBox error={m.error} retry={m.reload} />;
@@ -59,7 +60,7 @@ export default function ServiceMap() {
   return (
     <>
       <PageHeader crumbs={[{ href: "/apm", label: "APM" }, { label: "Service map" }]} title="Service map"
-        subtitle="Built from traces in the selected time range. Click a box to highlight its connections." />
+        subtitle="Built from traces in the selected time range. Click a box to highlight its connections." actions={live ? <LiveBadge {...stream} /> : undefined} />
       <Card>
         <div className="mb-3 flex flex-wrap gap-3 text-xs">
           {Object.entries(TYPE_LABEL).map(([k, l]) => <span key={k} className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-sm" style={{ background: TYPE_COLOR[k] }} />{l}</span>)}

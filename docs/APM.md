@@ -37,6 +37,24 @@ and **OTLP/gRPC** on port 4317.
 - **App metrics** (OTLP metrics) in the `Metric` source of the query language and dashboards.
 - **Alerts**: *App error rate above %*, *App p95 latency above ms*, and **anomaly** rules on p95, error rate or throughput.
 
+## Live view
+
+Pick **Live** in the time range picker on APM, Traces or the service map. The page keeps a server-sent event stream
+open (`GET /api/v1/apm/live`) and refreshes within about a second of new spans being stored (measured: 0.8 s from the
+app's export to the row on screen). If something in between blocks the stream, the page still refreshes every 30 s.
+
+What is left of the delay is the app's own exporter: OpenTelemetry SDKs batch spans and send them every **5 seconds** by
+default. For a near-instant Live view, shorten that in the app's environment:
+
+```yaml
+OTEL_BSP_SCHEDULE_DELAY: "1000"        # send spans every second (default 5000 ms)
+OTEL_METRIC_EXPORT_INTERVAL: "15000"   # runtime metrics every 15 s (default 60 s)
+```
+
+A gateway nginx in front of CloudGuard needs nothing extra: the stream's `X-Accel-Buffering: no` header turns off its
+buffering. Other proxies must not buffer `text/event-stream` responses and should allow an idle read of at least 30 s
+(a keep-alive comment is sent every 15 s).
+
 ## Query language, dashboards and SLOs
 - **Query** (CGQL), e.g. `SELECT percentile(duration, 95) FROM Transaction FACET service TIMESERIES SINCE 6 hours ago`.
   Sources: Transaction, Span, Log, HostSample, Metric, PageView, Check.
