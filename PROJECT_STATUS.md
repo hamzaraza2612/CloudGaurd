@@ -50,6 +50,8 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 - Agent 0.4: kept-alive HTTPS, faster log parsing, adaptive log interval, rate-limit-safe uploads, self-reported
   overhead on the host page; load-tested to 150 containers / 1,500 log lines/s (5.9 % of a core, 34 MB, no loss).
 - Getting-started checklist on the overview (`GET /api/v1/onboarding`).
+- 0.6.1: runtime charts (CPU, memory, GC, threads, exceptions) and an all-metrics picker on the APM service page;
+  counters charted as rates per process instance; sparse charts readable.
 
 ## Branches
 - `main`: the product (SaaS edition and everything shared). New features land here first.
@@ -57,6 +59,8 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
   and `main` is merged into it to take new features.
 
 ## Test results
+- 0.6.1: API 91 passed (adds .NET runtime charts with two pods and counter rates), agent 12 passed, web lint and
+  typecheck OK; service page checked in the browser with 30 minutes of .NET-shaped metrics, no console errors.
 - 0.6: API 90 passed, agent 12 passed (keep-alive and reconnect, rate-limit retry, log interval), web lint, typecheck,
   unit tests, production build OK; load test as above; checklist and agent overhead checked in the browser
   (desktop + 390 px, no console errors, dismiss works).

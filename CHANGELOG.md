@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1 — 2026-12-11
+- **Runtime charts on the APM service page**, built from the OTLP metrics the app already sends: CPU, memory (RSS and GC
+  committed), GC heap by generation, GC collections per minute, time paused in GC, allocation rate, threads and thread
+  pool queue, exceptions per minute, lock contentions, active requests. Works for .NET (old and new metric names), JVM,
+  Python, Node and Go; charts only appear for metrics the service sends.
+- **All metrics** picker on the service page charts any metric the service sends.
+- Counters (`process.cpu.time`, GC collections…) are now stored as counters and charted as a rate; each process instance
+  is kept apart so two pods of one service do not mix their totals.
+- Charts with little data: a single point now shows as a dot, the time axis is at least four buckets wide and time
+  labels no longer overlap.
+- API: `GET /api/v1/apm/services/{service}/runtime`, `GET /api/v1/apm/services/{service}/metric`.
+
 ## 0.6.0 — 2026-12-06
 - **Lighter agent (0.4)**: keeps one HTTPS connection open (was a TLS handshake for every request), faster log
   timestamp parsing, log reading spaced out on hosts with many containers. Under 60 containers at 600 log lines/s its

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useState } from "react";
+import { ApmRuntime } from "@/components/ApmRuntime";
 import { BarList, TimeChart } from "@/components/Chart";
 import { useTimeRange } from "@/components/prefs";
 import { Button, Card, ErrorBox, Input, PageHeader, Pill, Spinner, Stat, Table } from "@/components/ui";
@@ -152,6 +153,7 @@ export default function ServiceDetail() {
           )}
         </Card>
       </div>
+      <ApmRuntime service={service} minutes={minutes} tz={tz} language={d.language} />
       <Card className="mt-4" title="Traces" actions={<div className="flex gap-1"><Button variant={tab === "recent" ? "primary" : "ghost"} className="min-h-8 px-2" onClick={() => setTab("recent")}>Recent</Button><Button variant={tab === "slowest" ? "primary" : "ghost"} className="min-h-8 px-2" onClick={() => setTab("slowest")}>Slowest</Button></div>}>
         <Table head={["Request", "Duration", "Status", "When"]}>
           {(tab === "recent" ? d.recent_traces : d.slowest_traces).map((t: any, i: number) => <TraceRow key={i} t={t} tz={tz} />)}

@@ -16,7 +16,7 @@ from sqlalchemy import Float, Text, and_, case, cast, func, literal, select, upd
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm import Session
 
-from .. import apm, audit, ratelimit
+from .. import apm, audit, ratelimit, runtime_charts
 from ..config import get_settings
 from ..db import get_db, session_factory, utcnow
 from ..deps import OrgCtx, not_found, org_ctx, require
@@ -559,3 +559,24 @@ def app_metrics(service: str | None = None, name: str | None = Query(None, max_l
     rows = db.execute(select(b, agg.label("v"), func.max(AppMetricPoint.unit)).where(*cond, AppMetricPoint.name == name).group_by(b).order_by(b)).all()
     return {"name": name, "bucket_seconds": bucket, "points": [{"t": t, "value": round(v, 4) if v is not None else None} for t, v, _ in rows],
             "unit": rows[0][2] if rows else None}
+
+
+@router.get("/api/v1/apm/services/{service}/runtime")
+def service_runtime(service: str, minutes: int = 60, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Process and runtime charts (CPU, memory, GC, threads, exceptions) from the service's OTLP metrics, plus every other metric name."""
+    start, _, bucket = _window(minutes)
+    names = db.execute(select(AppMetricPoint.name, func.max(AppMetricPoint.unit), func.max(AppMetricPoint.kind))
+                       .where(AppMetricPoint.organization_id == ctx.org_id, AppMetricPoint.service == service, AppMetricPoint.ts >= start)
+                       .group_by(AppMetricPoint.name).order_by(AppMetricPoint.name).limit(1000)).all()
+    available = {n for n, _, _ in names}
+    return {"minutes": minutes, "bucket_seconds": bucket, "charts": runtime_charts.charts(db, ctx.org_id, service, start, bucket, available),
+            "metrics": [{"name": n, "unit": u, "kind": k, "charted": n in runtime_charts.CHARTED} for n, u, k in names]}
+
+
+@router.get("/api/v1/apm/services/{service}/metric")
+def service_metric(service: str, name: str = Query(..., max_length=200), split: str | None = Query(None, max_length=100), minutes: int = 60,
+                   ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Any one metric of the service: gauges averaged per bucket, counters as a rate per second; `split` groups by an attribute."""
+    start, _, bucket = _window(minutes)
+    data = runtime_charts.series(db, ctx.org_id, service, name, start, bucket, 1, (split,) if split else ())
+    return {"name": name, "bucket_seconds": bucket, "series": [{"name": k or name, "points": v} for k, v in sorted(data.items())]}

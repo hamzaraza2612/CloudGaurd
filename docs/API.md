@@ -52,6 +52,8 @@ Base path `/api/v1`. Browser clients use the session cookie plus the `x-csrf-tok
 | PATCH | `/api/v1/apm/errors/{error_id}` | apm |
 | GET | `/api/v1/apm/map` | apm |
 | GET | `/api/v1/apm/metrics` | apm |
+| GET | `/api/v1/apm/services/{service}/runtime` | apm (runtime charts + metric names) |
+| GET | `/api/v1/apm/services/{service}/metric?name=&split=` | apm (one metric; counters as a rate per second) |
 | GET | `/api/v1/apm/services` | apm |
 | GET | `/api/v1/apm/services/{service}` | apm |
 | PATCH | `/api/v1/apm/services/{service}/settings` | apm |

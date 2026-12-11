@@ -49,12 +49,14 @@ export function TimeChart({ series, unit = "", height = 200, stacked = false, ma
   const peak = Math.max(unit === "%" ? 10 : 1e-9, ...allVals, threshold ?? 0);
   // percentages never need headroom above 100
   const top = max ?? (unit === "%" && peak <= 100 ? Math.min(100, peak * 1.15) : peak * 1.15);
-  const t0 = empty ? 0 : new Date(times[0]).getTime(), t1 = empty ? 1 : new Date(times[times.length - 1]).getTime();
+  const t1 = empty ? 1 : new Date(times[times.length - 1]).getTime();
+  // with only a few buckets of data, keep a sensible axis (at least four buckets wide) and put the data on the right
+  const t0 = empty ? 0 : Math.min(new Date(times[0]).getTime(), t1 - bucketSeconds * 1000 * 4);
   const x = (t: number) => L + (t1 === t0 ? 0.5 : (t - t0) / (t1 - t0)) * (w - L - R);
   const y = (v: number) => T + (1 - Math.min(v, top) / top) * (H - T - B);
   const fmtT = (t: number) => new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", timeZone: tz, ...(t1 - t0 > 86400000 * 1.5 ? { day: "numeric", month: "short" } : {}) }).format(new Date(t));
 
-  const paths: { d: string; fill?: string; color: string; name: string }[] = [];
+  const paths: { d: string; fill?: string; color: string; name: string; dots: [number, number][] }[] = [];
   if (!empty) {
     if (stacked) {
       const base = times.map(() => 0);
@@ -62,24 +64,35 @@ export function TimeChart({ series, unit = "", height = 200, stacked = false, ma
         const upper = times.map((t, k) => base[k] + (lookup[i].get(t) ?? 0));
         const line = times.map((t, k) => `${k ? "L" : "M"}${x(new Date(t).getTime()).toFixed(1)} ${y(upper[k]).toFixed(1)}`).join(" ");
         const back = times.map((t, k) => `L${x(new Date(times[times.length - 1 - k]).getTime()).toFixed(1)} ${y(base[times.length - 1 - k]).toFixed(1)}`).join(" ");
-        paths.push({ d: line, fill: `${line} ${back} Z`, color: s.color!, name: s.name });
+        paths.push({ d: line, fill: `${line} ${back} Z`, color: s.color!, name: s.name, dots: times.length < 3 ? times.map((t, k) => [x(new Date(t).getTime()), y(upper[k])]) : [] });
         upper.forEach((u, k) => (base[k] = u));
       });
     } else {
       shown.forEach((s) => {
         let d = "", prev: number | null = null;
+        const pts: { t: number; v: number; start: boolean }[] = [];
         for (const p of s.points) {
           const t = new Date(p.t).getTime();
           if (p.v === null) { prev = null; continue; }
           const gap = prev !== null && t - prev > bucketSeconds * 1000 * 2.5;
-          d += `${d === "" || prev === null || gap ? "M" : "L"}${x(t).toFixed(1)} ${y(p.v).toFixed(1)} `;
+          const start = d === "" || prev === null || gap;
+          d += `${start ? "M" : "L"}${x(t).toFixed(1)} ${y(p.v).toFixed(1)} `;
+          pts.push({ t, v: p.v, start });
           prev = t;
         }
-        paths.push({ d, color: s.color!, name: s.name });
+        // a point with no neighbour draws no line, so show it as a dot (and show every point while there are few)
+        const dots = pts.filter((p, i) => pts.length <= 12 || (p.start && (i === pts.length - 1 || pts[i + 1].start))).map((p) => [x(p.t), y(p.v)] as [number, number]);
+        paths.push({ d, color: s.color!, name: s.name, dots });
       });
     }
   }
-  const ticks = w < 520 ? [t0, t1] : [t0, t0 + (t1 - t0) / 3, t0 + (2 * (t1 - t0)) / 3, t1];
+  // as many time labels as fit (about 90 px each), never two with the same text
+  const nTicks = Math.max(2, Math.min(5, Math.floor((w - L - R) / 90)));
+  const ticks: number[] = [];
+  for (let i = 0; i < nTicks; i++) {
+    const t = t0 + ((t1 - t0) * i) / (nTicks - 1);
+    if (!ticks.length || fmtT(t) !== fmtT(ticks[ticks.length - 1])) ticks.push(t);
+  }
   const ht = hover !== null ? times[hover] : null;
 
   return (
@@ -113,6 +126,7 @@ export function TimeChart({ series, unit = "", height = 200, stacked = false, ma
               <g key={p.name}>
                 {p.fill && <path d={p.fill} fill={p.color} fillOpacity={0.22} />}
                 <path d={p.d} fill="none" stroke={p.color} strokeWidth={2} strokeLinejoin="round" />
+                {p.dots.map(([cx, cy], i) => <circle key={i} cx={cx} cy={cy} r={3} fill={p.color} />)}
               </g>
             ))}
             {ticks.map((t, i) => <text key={i} x={x(t)} y={H - 6} textAnchor={i === 0 ? "start" : i === ticks.length - 1 ? "end" : "middle"} className="fill-zinc-500 text-[11px]">{fmtT(t)}</text>)}

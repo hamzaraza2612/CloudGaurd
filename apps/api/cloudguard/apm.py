@@ -261,7 +261,7 @@ def ingest_metrics(db: Session, org_id, req: ExportMetricsServiceRequest) -> dic
     oldest = now - timedelta(days=get_settings().metric_retention_days)
     rows, rejected = [], 0
 
-    def add(service, m, kind, dp, value):
+    def add(service, inst, m, kind, dp, value):
         nonlocal rejected
         if len(rows) >= MAX_POINTS:
             rejected += 1
@@ -270,28 +270,36 @@ def ingest_metrics(db: Session, org_id, req: ExportMetricsServiceRequest) -> dic
         if t < oldest or t > now + timedelta(hours=1) or value is None or value != value:  # NaN check
             rejected += 1
             return
-        attrs = _attrs(dp.attributes) or None
+        attrs = _attrs(dp.attributes)
+        if inst:
+            attrs["_instance"] = inst  # keeps cumulative counters of each process apart
+        attrs = attrs or None
         rows.append({"organization_id": org_id, "service": service, "name": m.name[:200], "unit": (m.unit or None) and m.unit[:32], "kind": kind,
                      "ts": t, "value": float(value), "attributes": attrs})
 
     for rm in req.resource_metrics:
         res = _attrs(rm.resource.attributes)
         service = str(res.get("service.name") or "unknown_service")[:120]
+        inst = str(_first(res, "service.instance.id", "host.name", "container.id", "process.pid") or "")[:120]
         for sm in rm.scope_metrics:
             for m in sm.metrics:
                 which = m.WhichOneof("data")
                 if which in ("gauge", "sum"):
+                    kind = which
+                    if which == "sum" and m.sum.is_monotonic:
+                        # counters: charts show their rate; cumulative ones are differenced per series
+                        kind = "delta" if m.sum.aggregation_temporality == 1 else "counter"
                     for dp in getattr(m, which).data_points:
                         v = dp.as_double if dp.WhichOneof("value") == "as_double" else dp.as_int
-                        add(service, m, which, dp, v)
+                        add(service, inst, m, kind, dp, v)
                 elif which in ("histogram", "exponential_histogram"):
                     for dp in getattr(m, which).data_points:
                         if dp.count:
-                            add(service, m, "histogram", dp, dp.sum / dp.count)  # mean per export interval
+                            add(service, inst, m, "histogram", dp, dp.sum / dp.count)  # mean per export interval
                 elif which == "summary":
                     for dp in m.summary.data_points:
                         if dp.count:
-                            add(service, m, "histogram", dp, dp.sum / dp.count)
+                            add(service, inst, m, "histogram", dp, dp.sum / dp.count)
     for i in range(0, len(rows), 2000):
         db.execute(insert(AppMetricPoint), rows[i : i + 2000])
     db.commit()

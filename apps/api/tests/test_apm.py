@@ -257,3 +257,45 @@ def test_otlp_grpc_receiver(owner):
     finally:
         server.stop(0)
     assert owner.get(f"/api/v1/apm/traces/{_tid(77)}").json()["services"] == ["dotnet-api"]
+
+
+def test_runtime_charts_from_dotnet_metrics(owner):
+    key = _key(owner)
+    a = new_client()
+    h = {"x-cloudguard-key": key, "content-type": "application/json"}
+    now = time.time_ns()
+    t1, t2 = now - 120_000_000_000, now - 60_000_000_000  # two exports a minute apart
+
+    def export(t, cpu, gen0, gen2, rss, inst="pod-a"):
+        res = {"attributes": [_kv("service.name", "cmsportal"), _kv("service.instance.id", inst)]}
+        counter = lambda pts: {"isMonotonic": True, "aggregationTemporality": 2, "dataPoints": pts}
+        return {"resourceMetrics": [{"resource": res, "scopeMetrics": [{"metrics": [
+            {"name": "process.cpu.time", "unit": "s", "sum": counter([{"timeUnixNano": str(t), "asDouble": cpu}])},
+            {"name": "process.runtime.dotnet.gc.collections.count", "unit": "{collections}", "sum": counter([
+                {"timeUnixNano": str(t), "asInt": str(gen0), "attributes": [_kv("generation", "gen0")]},
+                {"timeUnixNano": str(t), "asInt": str(gen2), "attributes": [_kv("generation", "gen2")]}])},
+            {"name": "process.memory.usage", "unit": "By", "sum": {"isMonotonic": False, "aggregationTemporality": 2,
+                                                                  "dataPoints": [{"timeUnixNano": str(t), "asInt": str(rss)}]}},
+            {"name": "custom.orders", "unit": "1", "gauge": {"dataPoints": [{"timeUnixNano": str(t), "asInt": "3"}]}}]}]}]}
+
+    for body in (export(t1, 10.0, 100, 5, 200_000_000), export(t2, 40.0, 160, 5, 300_000_000)):
+        assert a.post("/v1/metrics", headers=h, content=json.dumps(body)).status_code == 200
+    # a second process of the same service restarts its counters independently
+    assert a.post("/v1/metrics", headers=h, content=json.dumps(export(t1, 500.0, 900, 9, 100_000_000, "pod-b"))).status_code == 200
+    assert a.post("/v1/metrics", headers=h, content=json.dumps(export(t2, 530.0, 960, 9, 100_000_000, "pod-b"))).status_code == 200
+    kinds = {i["name"]: i["kind"] for i in owner.get("/api/v1/apm/metrics?service=cmsportal").json()["items"]}
+    assert kinds["process.cpu.time"] == "counter" and kinds["process.memory.usage"] == "sum"
+
+    r = owner.get("/api/v1/apm/services/cmsportal/runtime?minutes=15").json()
+    charts = {c["key"]: c for c in r["charts"]}
+    cpu = charts["cpu"]["series"][0]["points"]
+    assert cpu[-1]["v"] == 100.0  # (30 s + 30 s of CPU) / 60 s, as % of one core
+    gc = {s["name"]: s["points"][-1]["v"] for s in charts["gc"]["series"]}
+    assert gc == {"gen0": 120.0, "gen2": 0.0}  # per minute, both pods
+    mem = charts["memory"]["series"][0]
+    assert mem["name"] == "Process memory (RSS)" and mem["points"][-1]["v"] == 400_000_000
+    other = {m["name"]: m for m in r["metrics"]}
+    assert other["custom.orders"]["charted"] is False and other["process.cpu.time"]["charted"] is True
+    one = owner.get("/api/v1/apm/services/cmsportal/metric?name=process.runtime.dotnet.gc.collections.count&split=generation&minutes=15").json()
+    assert [s["name"] for s in one["series"]] == ["gen0", "gen2"] and one["series"][0]["points"][-1]["v"] == 2.0
+    assert owner.get("/api/v1/apm/services/cmsportal/runtime?minutes=7").status_code == 422
