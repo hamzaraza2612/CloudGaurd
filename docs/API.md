@@ -57,6 +57,7 @@ Base path `/api/v1`. Browser clients use the session cookie plus the `x-csrf-tok
 | GET | `/api/v1/apm/services` | apm |
 | GET | `/api/v1/apm/services/{service}` | apm |
 | PATCH | `/api/v1/apm/services/{service}/settings` | apm |
+| GET | `/api/v1/infra/dashboard?minutes=&servers=id,id` | infrastructure dashboard: hosts, a series per host per panel, busiest containers |
 | GET | `/api/v1/apm/live?service=` | apm (server-sent events: `spans` within about a second of new spans) |
 | GET | `/api/v1/apm/traces?service=&error=&min_ms=&q=&sort=recent&limit=` | apm (trace roots with span/service counts; `sort` recent or slowest; `minutes` 5, 10, 15, 60 … 10080) |
 | GET | `/api/v1/apm/traces/{trace_id}` | apm |

@@ -1,6 +1,11 @@
 # Changelog
 
 ## 0.6.1 — 2026-12-11
+- **Infrastructure dashboard** (`/infra`, Grafana style): host picker (all or any set of hosts), auto-refresh interval,
+  collapsible rows (Overview, CPU and load, Memory, Disk, Network, Containers, Hosts), stat panels with trends,
+  per-host CPU, memory and disk gauges with warning and critical thresholds, one line per host in every chart over the
+  whole selected range, the busiest containers by CPU and memory, a host table, and any panel full screen with
+  last/min/avg/max per series. API: `GET /api/v1/infra/dashboard?minutes=&servers=`.
 - **Runtime charts on the APM service page**, built from the OTLP metrics the app already sends: CPU, memory (RSS and GC
   committed), GC heap by generation, GC collections per minute, time paused in GC, allocation rate, threads and thread
   pool queue, exceptions per minute, lock contentions, active requests. Works for .NET (old and new metric names), JVM,

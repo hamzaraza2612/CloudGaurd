@@ -50,7 +50,7 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 - Agent 0.4: kept-alive HTTPS, faster log parsing, adaptive log interval, rate-limit-safe uploads, self-reported
   overhead on the host page; load-tested to 150 containers / 1,500 log lines/s (5.9 % of a core, 34 MB, no loss).
 - Getting-started checklist on the overview (`GET /api/v1/onboarding`).
-- 0.6.1: runtime charts (CPU, memory, GC, threads, exceptions) and an all-metrics picker on the APM service page;
+- 0.6.1: Grafana-style infrastructure dashboard (`/infra`); runtime charts (CPU, memory, GC, threads, exceptions) and an all-metrics picker on the APM service page;
   counters charted as rates per process instance; sparse charts readable; Traces page with scatter and filters;
   Live (server-sent events, 0.8 s from export to screen)/5m/10m ranges; services list with sparklines and quiet services kept.
 
@@ -60,9 +60,9 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
   and `main` is merged into it to take new features.
 
 ## Test results
-- 0.6.1: API 94 passed (adds the live stream, org isolation included; nearby logs on the trace page) (adds .NET runtime charts with two pods and counter rates; 5/10-minute windows, quiet services,
+- 0.6.1: API 95 passed (infra dashboard with host filter, container ranking and org isolation; adds the live stream, org isolation included; nearby logs on the trace page) (adds .NET runtime charts with two pods and counter rates; 5/10-minute windows, quiet services,
   trace roots across separately exported services, service filter, zero-filled series), agent 12 passed, web lint and
-  typecheck OK; service page, Traces (1h and Live), APM list checked in the browser with .NET-shaped data, 390 px
+  typecheck OK; service page, Traces (1h and Live), APM list and the infra dashboard (light, dark, full-screen panel) checked in the browser with .NET-shaped data, 390 px
   without horizontal scroll, no console errors.
 - 0.6: API 90 passed, agent 12 passed (keep-alive and reconnect, rate-limit retry, log interval), web lint, typecheck,
   unit tests, production build OK; load test as above; checklist and agent overhead checked in the browser

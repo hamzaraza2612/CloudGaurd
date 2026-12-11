@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, Bell as BellIcon, BookOpen, Boxes, Bug, ChevronDown, CreditCard, Gauge, Globe, LayoutDashboard, LayoutGrid, LogOut, LucideIcon, Menu,
-  Network, PhoneCall, Waypoints, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users, Wrench,
+  Network, PanelsTopLeft, PhoneCall, Waypoints, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users, Wrench,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
@@ -16,7 +16,7 @@ import { cx, Spinner } from "./ui";
 
 /** Pages that chart over time and so show the time range picker. */
 function usesTimeRange(path: string): boolean {
-  if (path === "/dashboard" || path === "/traces" || path === "/browser" || path.startsWith("/browser/")) return true;
+  if (path === "/dashboard" || path === "/infra" || path === "/traces" || path === "/browser" || path.startsWith("/browser/")) return true;
   if (path.startsWith("/servers/") || path.startsWith("/dashboards/")) return true;
   return (path === "/apm" || path.startsWith("/apm/")) && !path.startsWith("/apm/setup");
 }
@@ -25,6 +25,7 @@ type NavItem = { href: string; label: string; icon: LucideIcon };
 const NAV: { group?: string; items: NavItem[] }[] = [
   { items: [{ href: "/dashboard", label: "Overview", icon: LayoutDashboard }] },
   { group: "Infrastructure", items: [
+    { href: "/infra", label: "Infra dashboard", icon: PanelsTopLeft },
     { href: "/servers", label: "Hosts & clusters", icon: Server },
     { href: "/containers", label: "Containers", icon: Boxes },
     { href: "/uptime", label: "Uptime & checks", icon: Radar },

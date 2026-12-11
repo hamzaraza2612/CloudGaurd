@@ -24,8 +24,9 @@ export function fmtValue(v: number | null | undefined, unit: Unit, compact = fal
 }
 
 /** Time series chart: lines, or stacked areas (`stacked`). Gaps are breaks, never interpolated. */
-export function TimeChart({ series, unit = "", height = 200, stacked = false, max, markers = [], threshold, tz, bucketSeconds = 60, legend = true }: {
+export function TimeChart({ series, unit = "", height = 200, stacked = false, max, markers = [], threshold, tz, bucketSeconds = 60, legend = true, domain }: {
   series: Series[]; unit?: Unit; height?: number; stacked?: boolean; max?: number; markers?: Marker[]; threshold?: number; tz?: string; bucketSeconds?: number; legend?: boolean;
+  /** fixed time axis [from, to] in ms, e.g. the whole selected range */ domain?: [number, number];
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(600);
@@ -49,9 +50,9 @@ export function TimeChart({ series, unit = "", height = 200, stacked = false, ma
   const peak = Math.max(unit === "%" ? 10 : 1e-9, ...allVals, threshold ?? 0);
   // percentages never need headroom above 100
   const top = max ?? (unit === "%" && peak <= 100 ? Math.min(100, peak * 1.15) : peak * 1.15);
-  const t1 = empty ? 1 : new Date(times[times.length - 1]).getTime();
+  const t1 = domain ? domain[1] : empty ? 1 : new Date(times[times.length - 1]).getTime();
   // with only a few buckets of data, keep a sensible axis (at least four buckets wide) and put the data on the right
-  const t0 = empty ? 0 : Math.min(new Date(times[0]).getTime(), t1 - bucketSeconds * 1000 * 4);
+  const t0 = domain ? domain[0] : empty ? 0 : Math.min(new Date(times[0]).getTime(), t1 - bucketSeconds * 1000 * 4);
   const x = (t: number) => L + (t1 === t0 ? 0.5 : (t - t0) / (t1 - t0)) * (w - L - R);
   const y = (v: number) => T + (1 - Math.min(v, top) / top) * (H - T - B);
   const fmtT = (t: number) => new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", timeZone: tz, ...(t1 - t0 > 86400000 * 1.5 ? { day: "numeric", month: "short" } : {}) }).format(new Date(t));
