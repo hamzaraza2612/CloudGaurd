@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.2 — 2026-12-15
+- **Database monitoring for MongoDB, SQL Server on Linux and RabbitMQ** in the Linux agent, next to PostgreSQL, MySQL,
+  Redis and Nginx: connections, operations per second, blocked sessions, deadlocks, cache hit, queue depth, queues
+  without consumers, memory and disk alarms. Passwords never reach the command line.
+- `service-add --container <name>`: checks a database that runs in Docker on the same host through the container's
+  current IP, so no port has to be published.
+- **Databases & services page** (sidebar, Infrastructure): every check on every host with health, key numbers and a
+  filter by kind. API: `GET /api/v1/services`.
+- Docs: dev (databases in containers on one VM) and production (databases on their own VMs) setups, read-only
+  monitoring users and client tools per database.
+
 ## 0.6.1 — 2026-12-11
 - **Infrastructure dashboard** (`/infra`, Grafana style): host picker (all or any set of hosts), auto-refresh interval,
   collapsible rows (Overview, CPU and load, Memory, Disk, Network, Containers, Hosts), stat panels with trends,

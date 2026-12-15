@@ -192,7 +192,7 @@ class MetricsBatchIn(Strict):
 
 class ServiceSampleIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    kind: Literal["mysql", "postgres", "redis", "nginx", "windows_service", "iis", "mssql", "k8s_node"]
+    kind: Literal["mysql", "postgres", "redis", "nginx", "mongodb", "rabbitmq", "windows_service", "iis", "mssql", "k8s_node"]
     name: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.:@/ -]+$")
     ts: datetime | None = None
     ok: bool

@@ -53,6 +53,8 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
 - 0.6.1: Grafana-style infrastructure dashboard (`/infra`); runtime charts (CPU, memory, GC, threads, exceptions) and an all-metrics picker on the APM service page;
   counters charted as rates per process instance; sparse charts readable; Traces page with scatter and filters;
   Live (server-sent events, 0.8 s from export to screen)/5m/10m ranges; services list with sparklines and quiet services kept.
+- 0.6.2: agent checks for MongoDB, SQL Server (Linux, sqlcmd) and RabbitMQ; `--container` for databases in Docker;
+  Databases & services page across all hosts (`GET /api/v1/services`).
 
 ## Branches
 - `main`: the product (SaaS edition and everything shared). New features land here first.
@@ -60,6 +62,11 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
   and `main` is merged into it to take new features.
 
 ## Test results
+- 0.6.2: API 95 passed (org-wide services list, MongoDB and RabbitMQ kinds, auth required), agent 16 passed (MongoDB
+  password kept off argv, sqlcmd row parsing with the password in the environment, RabbitMQ management API, container IP
+  lookup); container IP lookup also checked against a real Docker container; Databases page checked in the browser,
+  390 px without horizontal scroll, no console errors. MongoDB, RabbitMQ and SQL Server were not run live here (image
+  registry rate limit); the checks are tested against recorded output shapes.
 - 0.6.1: API 95 passed (infra dashboard with host filter, container ranking and org isolation; adds the live stream, org isolation included; nearby logs on the trace page) (adds .NET runtime charts with two pods and counter rates; 5/10-minute windows, quiet services,
   trace roots across separately exported services, service filter, zero-filled series), agent 12 passed, web lint and
   typecheck OK; service page, Traces (1h and Live), APM list and the infra dashboard (light, dark, full-screen panel) checked in the browser with .NET-shaped data, 390 px

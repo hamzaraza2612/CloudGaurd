@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, Bell as BellIcon, BookOpen, Boxes, Bug, ChevronDown, CreditCard, Gauge, Globe, LayoutDashboard, LayoutGrid, LogOut, LucideIcon, Menu,
+  Activity, Bell as BellIcon, Database, BookOpen, Boxes, Bug, ChevronDown, CreditCard, Gauge, Globe, LayoutDashboard, LayoutGrid, LogOut, LucideIcon, Menu,
   Network, PanelsTopLeft, PhoneCall, Waypoints, Radar, ScrollText, Search, Send, Server, Settings, Shield, Siren, SquareTerminal, Target, User, Users, Wrench,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -28,6 +28,7 @@ const NAV: { group?: string; items: NavItem[] }[] = [
     { href: "/infra", label: "Infra dashboard", icon: PanelsTopLeft },
     { href: "/servers", label: "Hosts & clusters", icon: Server },
     { href: "/containers", label: "Containers", icon: Boxes },
+    { href: "/databases", label: "Databases & services", icon: Database },
     { href: "/uptime", label: "Uptime & checks", icon: Radar },
   ] },
   { group: "Applications", items: [

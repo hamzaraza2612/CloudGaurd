@@ -5,11 +5,13 @@ import { ago, dt } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { Card, Pill, Status, Table } from "./ui";
 
-const KIND: Record<string, string> = { mysql: "MySQL", postgres: "PostgreSQL", redis: "Redis", nginx: "Nginx", windows_service: "Windows services", iis: "IIS", mssql: "SQL Server", k8s_node: "Node" };
-const KEYS: Record<string, [string, string][]> = {
+export const KIND: Record<string, string> = { mysql: "MySQL", postgres: "PostgreSQL", redis: "Redis", mongodb: "MongoDB", rabbitmq: "RabbitMQ", nginx: "Nginx", windows_service: "Windows services", iis: "IIS", mssql: "SQL Server", k8s_node: "Node" };
+export const KEYS: Record<string, [string, string][]> = {
   mysql: [["connections", "Connections"], ["max_connections", "Max"], ["queries_per_sec", "Queries/s"], ["slow_queries_per_min", "Slow/min"], ["buffer_pool_hit_percent", "Buffer hit %"]],
   postgres: [["connections", "Connections"], ["max_connections", "Max"], ["commits_per_sec", "Commits/s"], ["cache_hit_percent", "Cache hit %"], ["longest_query_seconds", "Longest query s"]],
   redis: [["connected_clients", "Clients"], ["used_memory_bytes", "Memory (bytes)"], ["ops_per_sec", "Ops/s"], ["hit_rate_percent", "Hit %"], ["evicted_keys", "Evicted"]],
+  mongodb: [["connections", "Connections"], ["ops_per_sec", "Ops/s"], ["resident_mb", "Memory MB"], ["queued_readers", "Queued reads"], ["queued_writers", "Queued writes"], ["role", "Role"]],
+  rabbitmq: [["messages_ready", "Ready"], ["messages_unacked", "Unacked"], ["publish_per_sec", "Publish/s"], ["deliver_per_sec", "Deliver/s"], ["consumers", "Consumers"], ["queues_without_consumers", "Queues w/o consumer"], ["alarms", "Alarms"]],
   nginx: [["active_connections", "Active"], ["requests_per_sec", "Req/s"], ["reading", "Reading"], ["writing", "Writing"], ["waiting", "Waiting"]],
   windows_service: [["auto_total", "Auto-start"], ["running", "Running"], ["stopped", "Stopped (should run)"]],
   iis: [["current_connections", "Connections"], ["requests_per_sec", "Req/s"], ["aspnet_requests_per_sec", "ASP.NET req/s"], ["aspnet_errors_per_sec", "ASP.NET errors/s"], ["not_found_errors_per_sec", "404/s"]],
@@ -17,7 +19,7 @@ const KEYS: Record<string, [string, string][]> = {
   k8s_node: [["cpu_percent", "CPU %"], ["mem_percent", "Memory %"], ["pods", "Pods"], ["cpu_cores", "Cores"], ["kubelet", "Kubelet"]],
 };
 
-function fmt(v: unknown) {
+export function fmt(v: unknown) {
   if (typeof v !== "number") return v === undefined || v === null ? "—" : String(v);
   return Number.isInteger(v) ? v.toLocaleString() : v.toFixed(2);
 }
@@ -28,7 +30,7 @@ export function ServerServices({ serverId }: { serverId: string }) {
   return (
     <Card title={items.some((i) => i.kind === "k8s_node") ? "Nodes" : "Databases and services"}>
       {items.length === 0 ? (
-        <p className="text-sm text-zinc-500">No services monitored. On the server run <code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">sudo cloudguard-agent service-add</code> to add MySQL, PostgreSQL, Redis or Nginx.</p>
+        <p className="text-sm text-zinc-500">No services monitored. On the server run <code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">sudo cloudguard-agent service-add</code> to add PostgreSQL, MySQL, SQL Server, MongoDB, Redis, RabbitMQ or Nginx.</p>
       ) : (
         <div className="grid gap-3">
           {items.map((i) => (

@@ -240,3 +240,85 @@ def test_api_reuses_one_connection_and_survives_server_close():
         assert api.connections == 2
     finally:
         srv.shutdown()
+
+
+class _Proc:
+    def __init__(self, out, code=0, err=""):
+        self.stdout, self.returncode, self.stderr = out, code, err
+
+
+def test_mongodb_check_keeps_password_off_argv(monkeypatch, tmp_path):
+    pw = tmp_path / "pw"
+    pw.write_text("s3cret\n")
+    seen = {}
+
+    def run(args, **kw):
+        seen["args"] = args
+        seen["js"] = open(args[-1]).read()
+        return _Proc('{"connections": 7, "ops_total": 100, "role": "standalone", "version": "7.0.5", "resident_mb": 120}\n')
+
+    monkeypatch.setattr(ag.shutil, "which", lambda x: "/usr/bin/mongosh")
+    monkeypatch.setattr(ag.subprocess, "run", run)
+    svc = {"kind": "mongodb", "name": "m", "user": "cg", "password_file": str(pw), "host": "10.0.0.5"}
+    s = ag.Services([svc])
+    first = s.sample()[0]
+    assert first["ok"] and first["data"]["connections"] == 7 and first["data"]["role"] == "standalone"
+    assert "s3cret" not in " ".join(seen["args"]) and "s3cret" in seen["js"] and "10.0.0.5:27017" in seen["js"]
+
+
+def test_mssql_check_parses_sqlcmd_row(monkeypatch, tmp_path):
+    pw = tmp_path / "pw"
+    pw.write_text("Pa55")
+    seen = {}
+
+    def run(args, **kw):
+        seen["args"], seen["env"] = args, kw["env"]
+        return _Proc("12|5000|0|0|3000|99.50|2|1|0|1048576|3600|16.0.4135.4\n")
+
+    monkeypatch.setattr(ag.shutil, "which", lambda x: "/usr/bin/sqlcmd")
+    monkeypatch.setattr(ag.subprocess, "run", run)
+    d = ag.check_mssql({"kind": "mssql", "user": "cg", "password_file": str(pw), "port": 1433})
+    assert d["user_connections"] == 12 and d["buffer_cache_hit_percent"] == 99.5 and d["version"] == "16.0.4135.4"
+    assert "Pa55" not in " ".join(seen["args"]) and seen["env"]["SQLCMDPASSWORD"] == "Pa55" and "-C" in seen["args"]
+
+
+def test_rabbitmq_check_reads_management_api(monkeypatch):
+    data = {
+        "/api/overview": {"rabbitmq_version": "3.13.1", "queue_totals": {"messages_ready": 40, "messages_unacknowledged": 2},
+                          "message_stats": {"publish_details": {"rate": 5.5}}, "object_totals": {"consumers": 3, "connections": 4, "channels": 4}},
+        "/api/queues": [{"name": "orders", "messages": 40, "consumers": 0}, {"name": "mail", "messages": 0, "consumers": 1}],
+        "/api/nodes": [{"name": "rabbit@a", "mem_alarm": False, "disk_free_alarm": False, "mem_used": 1000, "running": True}],
+    }
+
+    class R:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n):
+            return json.dumps(self.body).encode()
+
+    def urlopen(req, timeout):
+        assert req.headers["Authorization"].startswith("Basic ")
+        return R(data[req.full_url.split("15672")[1].split("?")[0]])
+
+    monkeypatch.setattr(ag.urllib.request, "urlopen", urlopen)
+    d = ag.check_rabbitmq({"kind": "rabbitmq", "user": "cg"})
+    assert d["messages_ready"] == 40 and d["queues"] == 2 and d["queues_without_consumers"] == 1 and d["biggest_queue"] == "orders"
+    assert d["alarms"] == 0 and d["version"] == "3.13.1"
+
+
+def test_container_option_resolves_container_ip(monkeypatch):
+    class D:
+        def get(self, path):
+            assert path == "/containers/postgres/json"
+            return {"NetworkSettings": {"Networks": {"app_default": {"IPAddress": "172.18.0.4"}}}}
+
+    monkeypatch.setattr(ag, "Docker", D)
+    assert ag._host({"container": "/postgres"}) == "172.18.0.4"
+    assert ag._host({"host": "db.internal"}) == "db.internal"

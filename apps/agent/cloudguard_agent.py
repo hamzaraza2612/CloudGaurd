@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
 STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
 DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
@@ -837,7 +837,7 @@ def _num(v):
 
 
 def check_redis(svc: dict) -> dict:
-    host, port = svc.get("host", "127.0.0.1"), int(svc.get("port", 6379))
+    host, port = _host(svc), int(svc.get("port", 6379))
     with socket.create_connection((host, port), timeout=SERVICE_TIMEOUT) as sk:
         f = sk.makefile("rb")
 
@@ -897,7 +897,7 @@ def check_mysql(svc: dict) -> dict:
         cnf.flush()
         sql = ("SHOW GLOBAL STATUS WHERE Variable_name IN (%s); SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','version')"
                % ",".join("'%s'" % v for v in MYSQL_VARS))
-        args = [exe, f"--defaults-extra-file={cnf.name}", "-h", svc.get("host", "127.0.0.1"), "-P", str(svc.get("port", 3306)), "-N", "-B", "-e", sql]
+        args = [exe, f"--defaults-extra-file={cnf.name}", "-h", _host(svc), "-P", str(svc.get("port", 3306)), "-N", "-B", "-e", sql]
         if svc.get("socket"):
             args[3:7] = ["-S", svc["socket"]]
         p = subprocess.run(args, capture_output=True, text=True, timeout=SERVICE_TIMEOUT)
@@ -918,7 +918,7 @@ def check_postgres(svc: dict) -> dict:
     pw = _secret(svc)
     if pw:
         env["PGPASSWORD"] = pw
-    dsn = svc.get("dsn") or f"host={svc.get('host', '127.0.0.1')} port={svc.get('port', 5432)} dbname={svc.get('dbname', 'postgres')} user={svc.get('user', 'cloudguard')}"
+    dsn = svc.get("dsn") or f"host={_host(svc)} port={svc.get('port', 5432)} dbname={svc.get('dbname', 'postgres')} user={svc.get('user', 'cloudguard')}"
     p = subprocess.run([exe, dsn, "-X", "-A", "-t", "-c", PG_SQL], capture_output=True, text=True, timeout=SERVICE_TIMEOUT + 2, env=env)
     if p.returncode != 0:
         raise ValueError(p.stderr.strip().splitlines()[-1][:300] if p.stderr.strip() else f"psql exited {p.returncode}")
@@ -928,8 +928,140 @@ def check_postgres(svc: dict) -> dict:
     return {k: (v if isinstance(v, bool) or k == "version" else _num(v)) for k, v in d.items()}
 
 
-CHECKS = {"redis": check_redis, "nginx": check_nginx, "mysql": check_mysql, "postgres": check_postgres}
-RATES = {"nginx": {"requests": "requests_per_sec"}, "mysql": {"questions": "queries_per_sec", "slow_queries": "slow_queries_per_min"},
+
+def _host(svc: dict, default: str = "127.0.0.1") -> str:
+    """The address to check: a container's current IP when --container is set (databases running in Docker without a
+    published port), else --host."""
+    name = svc.get("container")
+    if not name:
+        return svc.get("host", default)
+    info = Docker().get(f"/containers/{urllib.parse.quote(name.lstrip('/'))}/json")
+    for net in (info.get("NetworkSettings", {}).get("Networks") or {}).values():
+        if net.get("IPAddress"):
+            return net["IPAddress"]
+    raise ValueError(f"container {name} has no IP address (is it running, or on the host network? then use --host 127.0.0.1)")
+
+
+MONGO_JS = """
+const uri = %s;
+const conn = connect(uri);
+const st = conn.adminCommand({serverStatus: 1, repl: 1, metrics: 0, locks: 0});
+const hello = conn.adminCommand({hello: 1});
+const op = st.opcounters || {};
+const wt = (st.wiredTiger || {}).cache || {};
+print(JSON.stringify({
+  connections: st.connections ? st.connections.current : null,
+  connections_available: st.connections ? st.connections.available : null,
+  ops_total: (op.insert || 0) + (op.query || 0) + (op.update || 0) + (op.delete || 0) + (op.getmore || 0) + (op.command || 0),
+  inserts: op.insert || 0, queries: op.query || 0, updates: op.update || 0, deletes: op.delete || 0,
+  resident_mb: st.mem ? st.mem.resident : null,
+  cache_used_bytes: wt["bytes currently in the cache"] || null,
+  cache_max_bytes: wt["maximum bytes configured"] || null,
+  net_in_bytes: st.network ? Number(st.network.bytesIn) : null,
+  net_out_bytes: st.network ? Number(st.network.bytesOut) : null,
+  queued_readers: st.globalLock && st.globalLock.currentQueue ? st.globalLock.currentQueue.readers : null,
+  queued_writers: st.globalLock && st.globalLock.currentQueue ? st.globalLock.currentQueue.writers : null,
+  role: hello.setName ? (hello.isWritablePrimary ? "primary" : (hello.secondary ? "secondary" : "other")) : "standalone",
+  uptime_seconds: st.uptime, version: st.version
+}));
+"""
+
+
+def check_mongodb(svc: dict) -> dict:
+    exe = shutil.which("mongosh")
+    if not exe:
+        raise ValueError("mongosh not installed (https://www.mongodb.com/docs/mongodb-shell/install/)")
+    if svc.get("dsn"):
+        uri = svc["dsn"]
+    else:
+        auth = ""
+        if svc.get("user"):
+            auth = urllib.parse.quote(svc["user"], safe="") + ":" + urllib.parse.quote(_secret(svc) or "", safe="") + "@"
+        uri = f"mongodb://{auth}{_host(svc)}:{svc.get('port', 27017)}/?authSource={urllib.parse.quote(svc.get('dbname', 'admin'))}" \
+              f"&directConnection=true&serverSelectionTimeoutMS={SERVICE_TIMEOUT * 1000}"
+    # the connection string (with its password) goes in a private script file, never on the command line
+    with tempfile.NamedTemporaryFile("w", prefix="cg-mongo-", suffix=".js", delete=True) as js:
+        os.chmod(js.name, 0o600)
+        js.write(MONGO_JS % json.dumps(uri))
+        js.flush()
+        p = subprocess.run([exe, "--nodb", "--quiet", "--norc", js.name], capture_output=True, text=True, timeout=SERVICE_TIMEOUT + 10)
+    if p.returncode != 0:
+        msg = (p.stderr.strip() or p.stdout.strip()).splitlines()
+        raise ValueError(msg[-1][:300] if msg else f"mongosh exited {p.returncode}")
+    d = json.loads(p.stdout.strip().splitlines()[-1])
+    return {k: (v if k in ("role", "version") else _num(v)) for k, v in d.items()}
+
+
+MSSQL_SQL = (
+    "SET NOCOUNT ON; SELECT "
+    "(SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name='User Connections' AND object_name LIKE '%General Statistics%'),"
+    "(SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name='Batch Requests/sec' AND object_name LIKE '%SQL Statistics%'),"
+    "(SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name='Processes blocked' AND object_name LIKE '%General Statistics%'),"
+    "(SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name='Number of Deadlocks/sec' AND instance_name='_Total'),"
+    "(SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters WHERE counter_name='Page life expectancy' AND object_name LIKE '%Buffer Manager%'),"
+    "(SELECT CAST(100.0 * a.cntr_value / NULLIF(b.cntr_value, 0) AS decimal(6,2)) FROM sys.dm_os_performance_counters a "
+    " JOIN sys.dm_os_performance_counters b ON b.object_name = a.object_name AND b.counter_name = 'Buffer cache hit ratio base' "
+    " WHERE a.counter_name = 'Buffer cache hit ratio'),"
+    "(SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id > 50),"
+    "(SELECT ISNULL(MAX(DATEDIFF(second, start_time, GETDATE())), 0) FROM sys.dm_exec_requests WHERE session_id > 50 AND session_id <> @@SPID),"
+    "(SELECT COUNT(*) FROM sys.databases WHERE state_desc <> 'ONLINE'),"
+    "(SELECT CAST(SUM(size) AS bigint) * 8192 FROM sys.master_files),"
+    "(SELECT DATEDIFF(second, sqlserver_start_time, GETDATE()) FROM sys.dm_os_sys_info),"
+    "CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(32))"
+)
+MSSQL_COLS = ("user_connections", "batch_requests", "processes_blocked", "deadlocks", "page_life_expectancy", "buffer_cache_hit_percent",
+              "active_requests", "longest_request_seconds", "databases_not_online", "data_size_bytes", "uptime_seconds", "version")
+
+
+def check_mssql(svc: dict) -> dict:
+    exe = shutil.which("sqlcmd") or next((x for x in ("/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd") if os.path.exists(x)), None)
+    if not exe:
+        raise ValueError("sqlcmd not installed (apt install mssql-tools18, see docs/MONITORING.md)")
+    env = {**os.environ, "SQLCMDPASSWORD": _secret(svc) or ""}  # the password never appears on the command line
+    server = f"{_host(svc)},{svc.get('port', 1433)}"
+    args = [exe, "-S", server, "-U", svc.get("user", "cloudguard"), "-l", str(SERVICE_TIMEOUT), "-h", "-1", "-W", "-s", "|", "-b", "-Q", MSSQL_SQL]
+    if svc.get("trust_cert", True):
+        args.insert(1, "-C")  # local and container SQL Servers use a self-signed certificate
+    p = subprocess.run(args, capture_output=True, text=True, timeout=SERVICE_TIMEOUT + 10, env=env)
+    if p.returncode != 0:
+        msg = (p.stderr.strip() or p.stdout.strip()).splitlines()
+        raise ValueError(msg[-1][:300] if msg else f"sqlcmd exited {p.returncode}")
+    row = next((ln for ln in p.stdout.splitlines() if ln.count("|") == len(MSSQL_COLS) - 1), None)
+    if row is None:
+        raise ValueError("unexpected sqlcmd output")
+    vals = [None if v in ("", "NULL") else v for v in row.split("|")]
+    return {k: (v if k == "version" else _num(v)) for k, v in zip(MSSQL_COLS, vals)}
+
+
+def check_rabbitmq(svc: dict) -> dict:
+    base = (svc.get("url") or f"http://{_host(svc)}:{svc.get('port', 15672)}").rstrip("/")
+    token = base64.b64encode(f"{svc.get('user', 'guest')}:{_secret(svc) or ''}".encode()).decode()
+
+    def get(path):
+        req = urllib.request.Request(base + path, headers={"authorization": f"Basic {token}"})
+        with urllib.request.urlopen(req, timeout=SERVICE_TIMEOUT) as r:
+            return json.loads(r.read(4 << 20))
+
+    ov = get("/api/overview")
+    qt, ms = ov.get("queue_totals") or {}, ov.get("message_stats") or {}
+    ot = ov.get("object_totals") or {}
+    queues = get("/api/queues?columns=name,messages,messages_unacknowledged,consumers")
+    nodes = get("/api/nodes?columns=name,mem_alarm,disk_free_alarm,mem_used,fd_used,running")
+    biggest = max(queues, key=lambda q: q.get("messages") or 0, default=None)
+    return {"messages_ready": _num(qt.get("messages_ready")), "messages_unacked": _num(qt.get("messages_unacknowledged")),
+            "publish_per_sec": _num((ms.get("publish_details") or {}).get("rate")), "deliver_per_sec": _num((ms.get("deliver_get_details") or {}).get("rate")),
+            "queues": len(queues), "queues_without_consumers": sum(1 for q in queues if not q.get("consumers") and q.get("messages")),
+            "consumers": _num(ot.get("consumers")), "connections": _num(ot.get("connections")), "channels": _num(ot.get("channels")),
+            "biggest_queue": biggest["name"][:120] if biggest and biggest.get("messages") else None,
+            "biggest_queue_messages": _num(biggest.get("messages")) if biggest else None,
+            "alarms": sum(1 for n in nodes if n.get("mem_alarm") or n.get("disk_free_alarm")), "nodes_down": sum(1 for n in nodes if n.get("running") is False),
+            "mem_used_bytes": _num(sum(n.get("mem_used") or 0 for n in nodes)), "version": ov.get("rabbitmq_version")}
+
+
+CHECKS = {"redis": check_redis, "nginx": check_nginx, "mysql": check_mysql, "postgres": check_postgres, "mongodb": check_mongodb,
+          "mssql": check_mssql, "rabbitmq": check_rabbitmq}
+RATES = {"mongodb": {"ops_total": "ops_per_sec"}, "mssql": {"batch_requests": "batch_requests_per_sec", "deadlocks": "deadlocks_per_sec"},
+         "nginx": {"requests": "requests_per_sec"}, "mysql": {"questions": "queries_per_sec", "slow_queries": "slow_queries_per_min"},
          "postgres": {"xact_commit": "commits_per_sec", "xact_rollback": "rollbacks_per_sec", "deadlocks": "deadlocks_per_min"}}
 
 
@@ -1310,10 +1442,12 @@ def cmd_status(_args) -> None:
 def cmd_service_add(args) -> None:
     cfg = load_config()
     svc = {"kind": args.kind, "name": args.name or args.kind}
-    for k in ("host", "port", "user", "password_file", "url", "dbname", "dsn", "socket"):
+    for k in ("host", "port", "user", "password_file", "url", "dbname", "dsn", "socket", "container"):
         v = getattr(args, k, None)
         if v:
             svc[k] = int(v) if k == "port" else v
+    if getattr(args, "no_trust_cert", False):
+        svc["trust_cert"] = False
     result = Services([svc]).sample()[0]
     print(json.dumps(result, indent=2))
     if not result["ok"] and not args.force:
@@ -1356,11 +1490,13 @@ def main(argv=None) -> None:
     e.add_argument("--no-processes", action="store_true", help="do not report top processes")
     sp.add_parser("run")
     sp.add_parser("status")
-    a = sp.add_parser("service-add", help="add a local mysql/postgres/redis/nginx check")
+    a = sp.add_parser("service-add", help="add a database or service check: " + ", ".join(sorted(CHECKS)))
     a.add_argument("kind", choices=sorted(CHECKS))
     a.add_argument("--name")
     for opt in ("--host", "--port", "--user", "--password-file", "--url", "--dbname", "--dsn", "--socket"):
         a.add_argument(opt)
+    a.add_argument("--container", help="check a database running in this Docker container (uses its current IP)")
+    a.add_argument("--no-trust-cert", action="store_true", help="mssql: verify the server certificate")
     a.add_argument("--force", action="store_true")
     r = sp.add_parser("service-remove")
     r.add_argument("name")

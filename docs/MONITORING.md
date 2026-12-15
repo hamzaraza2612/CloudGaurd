@@ -92,20 +92,75 @@ Uptime → *Public status page*: choose an address (`/status/<slug>`), title and
 hosts or error messages.
 
 ## Databases and services (agent)
-On a monitored server:
+The agent checks databases, brokers and web servers and reports their health and key numbers every collection
+interval. Every check shows on the host page and on **Databases & services** (all hosts in one list), and the
+*Database or service down* rule alerts after 60 s of failed checks. Container CPU, memory, restarts and logs of a
+database that runs in Docker already show under Containers and on the Infra dashboard; the checks below add what only
+the database itself knows (connections, queries per second, cache hit, blocked sessions, queue depth…).
+
+| Kind | What it reports | Needs on the agent host |
+|---|---|---|
+| `postgres` | connections vs max, commits/s, rollbacks, deadlocks, cache hit %, longest query | `psql` (`apt install postgresql-client`) |
+| `mysql` | connections vs max, queries/s, slow queries/min, buffer pool hit % | `mysql` (`apt install default-mysql-client`) |
+| `mssql` | connections, batch requests/s, blocked processes, deadlocks/s, page life expectancy, buffer cache hit %, longest request, databases not online | `sqlcmd` (mssql-tools18, below) |
+| `mongodb` | connections, ops/s, memory, WiredTiger cache, queued readers/writers, replica set role | `mongosh` |
+| `redis` | clients, memory, ops/s, hit %, evicted keys | nothing |
+| `rabbitmq` | messages ready and unacked, publish and deliver rate, consumers, queues with messages but no consumer, memory and disk alarms | nothing (management plugin, port 15672) |
+| `nginx` | active connections, requests/s | nothing (`stub_status` enabled) |
+
+### Databases in Docker on the same VM (development)
+Use `--container <name>`: the agent looks up the container's current IP from Docker on every check, so no port has to
+be published and a restart that changes the IP does not break the check. If the port is published on the host, use
+`--host 127.0.0.1` instead.
 ```bash
-sudo cloudguard-agent service-add postgres --name main --host 127.0.0.1 --port 5432 --user cloudguard --password-file /etc/cloudguard/pg.pass
-sudo cloudguard-agent service-add mysql --name shop --host 127.0.0.1 --user cloudguard --password-file /etc/cloudguard/mysql.pass
-sudo cloudguard-agent service-add redis --name cache --host 127.0.0.1 --port 6379 [--password-file /etc/cloudguard/redis.pass]
-sudo cloudguard-agent service-add nginx --name edge --url http://127.0.0.1/nginx_status
+sudo install -d -m 700 /etc/cloudguard
+echo 'monitor-password' | sudo tee /etc/cloudguard/pg.pass >/dev/null && sudo chmod 600 /etc/cloudguard/pg.pass
+sudo cloudguard-agent service-add postgres --name dev-postgres --container postgres --user cloudguard --password-file /etc/cloudguard/pg.pass
+sudo cloudguard-agent service-add mongodb --name dev-mongo --container mongo --user cloudguard --password-file /etc/cloudguard/mongo.pass
+sudo cloudguard-agent service-add mssql --name dev-mssql --container mssql --user cloudguard --password-file /etc/cloudguard/mssql.pass
+sudo cloudguard-agent service-add redis --name dev-redis --container redis [--password-file /etc/cloudguard/redis.pass]
+sudo cloudguard-agent service-add rabbitmq --name dev-rabbit --container rabbitmq --user cloudguard --password-file /etc/cloudguard/rabbit.pass
 sudo cloudguard-agent service-test
 sudo systemctl restart cloudguard-agent
 ```
-Use a read-only monitoring user (PostgreSQL: `pg_monitor` role; MySQL: `PROCESS, REPLICATION CLIENT`). MySQL and
-PostgreSQL checks use the `mysql`/`psql` client on the host; Redis and Nginx need nothing extra. Nginx needs
-`stub_status` enabled. Credentials stay in `/etc/cloudguard/agent.json` (mode 600) and are never sent to CloudGuard.
-Metrics (connections vs max, queries/commits per second, cache hit %, slow queries, longest query, memory, ops/s…)
-show on the server page; the *Database or service down* rule alerts after 60 s of failed checks.
+`service-add` runs the check once and only saves it when it works (`--force` saves anyway). A container on the host
+network has no own IP: use `--host 127.0.0.1`.
+
+### Databases on their own VMs (production)
+Two ways, both fine; the first is recommended:
+1. **Install the agent on every database VM** (same install command as any host). You get the VM's CPU, memory, disk
+   and network as well, and the check connects locally (`--host 127.0.0.1` or `--container <name>`).
+2. **Check from another host** that can reach the database: `--host db1.internal --port 5432`. Use this for managed
+   databases (RDS, Azure SQL, Atlas) where no agent can be installed.
+
+Name each check after the database role (`orders-db`, `cms-sql`, `bus`) so the list reads well across environments.
+
+### Monitoring users (read-only)
+```sql
+-- PostgreSQL
+CREATE ROLE cloudguard LOGIN PASSWORD '...'; GRANT pg_monitor TO cloudguard;
+-- MySQL
+CREATE USER 'cloudguard'@'%' IDENTIFIED BY '...'; GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'cloudguard'@'%';
+-- SQL Server
+CREATE LOGIN cloudguard WITH PASSWORD = '...'; GRANT VIEW SERVER STATE TO cloudguard; GRANT VIEW ANY DEFINITION TO cloudguard;
+```
+MongoDB: `db.getSiblingDB("admin").createUser({user: "cloudguard", pwd: "...", roles: [{role: "clusterMonitor", db: "admin"}]})`.
+RabbitMQ: `rabbitmqctl add_user cloudguard '...'`, `rabbitmqctl set_user_tags cloudguard monitoring`,
+`rabbitmqctl set_permissions -p / cloudguard '' '' '.*'`; the management plugin must be on
+(`rabbitmq-plugins enable rabbitmq_management`, the `-management` Docker image has it).
+
+### Client tools (Debian/Ubuntu)
+```bash
+sudo apt install -y postgresql-client default-mysql-client
+# mongosh and sqlcmd come from the vendors' apt repositories:
+# https://www.mongodb.com/docs/mongodb-shell/install/   (package mongodb-mongosh)
+# https://learn.microsoft.com/sql/linux/sql-server-linux-setup-tools   (package mssql-tools18, sqlcmd in /opt/mssql-tools18/bin)
+```
+SQL Server in a container uses a self-signed certificate, so the check trusts it by default; pass `--no-trust-cert` to
+verify it. Passwords are read from the `--password-file` (mode 600) on each check; for `psql`, `sqlcmd` and `mongosh`
+they are passed through the environment or a private temporary file, never on the command line. Credentials stay on
+the host in `/etc/cloudguard/agent.json` and are never sent to CloudGuard. On Windows, SQL Server and IIS are checked
+by the Windows agent (`docs/AGENT_INSTALLATION.md`).
 
 ## Container events
 Every agent snapshot is compared with the last one: started, stopped (with exit code; 137 = killed, usually OOM),

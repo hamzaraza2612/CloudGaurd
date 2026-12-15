@@ -255,6 +255,20 @@ def server_services(server_id: uuid.UUID, ctx: OrgCtx = Depends(org_ctx), db: Se
                        "last_error": i.last_error, "data": i.last_data or {}, "last_seen_at": i.last_seen_at} for i in rows]}
 
 
+@router.get("/services")
+def all_services(ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
+    """Every database and service check across all hosts, for the Databases page."""
+    rows = db.execute(select(ServiceInstance, Server).join(Server, Server.id == ServiceInstance.server_id)
+                      .where(ServiceInstance.organization_id == ctx.org_id, Server.status != "deleted")
+                      .order_by(ServiceInstance.kind, Server.name, ServiceInstance.name)).all()
+    out = []
+    for i, srv in rows:
+        stale = utcnow() - i.last_seen_at > timedelta(seconds=max(srv.collect_interval * 4, 120))
+        out.append({"id": str(i.id), "kind": i.kind, "name": i.name, "server_id": str(srv.id), "server": srv.name, "ok": i.ok and not stale, "stale": stale,
+                    "last_error": i.last_error, "data": i.last_data or {}, "last_seen_at": i.last_seen_at})
+    return {"items": out}
+
+
 @router.get("/services/{instance_id}/samples")
 def service_history(instance_id: uuid.UUID, hours: int = 6, ctx: OrgCtx = Depends(org_ctx), db: Session = Depends(get_db)):
     inst = db.scalar(select(ServiceInstance).where(ServiceInstance.id == instance_id, ServiceInstance.organization_id == ctx.org_id))

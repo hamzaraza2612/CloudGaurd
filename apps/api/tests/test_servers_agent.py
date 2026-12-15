@@ -173,6 +173,14 @@ def test_windows_agent_protocol_event_logs_and_services(owner):
     assert a.post("/api/v1/agent/services", headers=h, json={"services": svc}).status_code == 200
     kinds = {i["kind"]: i for i in owner.get(f"/api/v1/servers/{sid}/services").json()["items"]}
     assert kinds["windows_service"]["ok"] is False and kinds["mssql"]["data"]["user_connections"] == 12
+    lin = [{"kind": "mongodb", "name": "mongo", "ok": True, "data": {"connections": 3, "role": "standalone"}},
+           {"kind": "rabbitmq", "name": "rabbit", "ok": False, "error": "URLError: connection refused"}]
+    assert a.post("/api/v1/agent/services", headers=h, json={"services": lin}).status_code == 200
+    every = owner.get("/api/v1/services").json()["items"]
+    assert {i["kind"] for i in every} == {"windows_service", "iis", "mssql", "mongodb", "rabbitmq"}
+    rb = next(i for i in every if i["kind"] == "rabbitmq")
+    assert rb["ok"] is False and rb["server_id"] == sid and rb["server"] and "refused" in rb["last_error"]
+    assert new_client().get("/api/v1/services").status_code in (401, 403)
 
 
 def test_kubernetes_cluster_agent_payloads(owner):
