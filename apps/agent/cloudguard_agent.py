@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
 STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
 DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
@@ -52,6 +53,10 @@ CHUNK_TARGET = 1024 * 1024  # uncompressed bytes per chunk
 SPOOL_MAX_BYTES = 200 * 1024 * 1024
 METRIC_QUEUE_MAX = 360
 OVERLAP_SECONDS = 5
+LOG_CYCLE_BUDGET = 20.0  # seconds of log reading per cycle; the rest waits for the next cycle
+LOG_READ_TIMEOUT = 10  # seconds without data from Docker before a container's read is given up
+LOG_SLOW_SKIP = 300  # seconds a container is skipped after its read timed out
+LOG_STUCK_AFTER = 3  # timed-out reads with no progress before the backlog is skipped
 
 log = logging.getLogger("cloudguard-agent")
 
@@ -301,7 +306,7 @@ class Docker:
     def logs(self, docker_id: str, since: tuple[int, int], tty: bool, cap: int):
         """Yields (stream, raw_line_bytes) incrementally, reading at most `cap` bytes."""
         q = urllib.parse.urlencode({"stdout": 1, "stderr": 1, "timestamps": 1, "follow": 0, "since": f"{since[0]}.{since[1]:09d}"})
-        c, r = self._req(f"/containers/{docker_id}/logs?{q}", timeout=30)
+        c, r = self._req(f"/containers/{docker_id}/logs?{q}", timeout=LOG_READ_TIMEOUT)
         try:
             if r.status >= 400:
                 raise RuntimeError(f"docker logs API {r.status}")
@@ -667,6 +672,10 @@ class LogCollector:
         except (OSError, ValueError):
             self.ckpt = {}
         self.dropped = False
+        self.over_quota: set[tuple[str, str]] = set()  # (docker_id, day) the server refused as over the daily limit
+        self.slow_until: dict[str, float] = {}  # docker_id -> monotonic time its next read may start
+        self.stuck: dict[str, int] = {}  # docker_id -> timed-out reads in a row that made no progress
+        self.cursor = 0  # where the next cycle starts, so a budget cut does not starve the same containers
 
     def _save_ckpt(self) -> None:
         atomic_write(self.ckpt_path, json.dumps(self.ckpt).encode())
@@ -704,10 +713,24 @@ class LogCollector:
         for did in list(self.ckpt):
             if did not in live:
                 del self.ckpt[did]
-        for c in containers:
+        today = utcnow().strftime("%Y-%m-%d")
+        self.over_quota = {k for k in self.over_quota if k[1] >= today}
+        started = time.monotonic()
+        n = len(containers)
+        order = [containers[(self.cursor + i) % n] for i in range(n)] if n else []
+        for i, c in enumerate(order):
+            if time.monotonic() - started > LOG_CYCLE_BUDGET:
+                self.cursor = (self.cursor + i) % n  # out of time: the next cycle starts here
+                break
             if (c.get("log_driver") or "json-file") not in SUPPORTED_DRIVERS:
                 continue
             did = c["docker_id"]
+            if self.slow_until.get(did, 0) > time.monotonic():
+                continue
+            if (did, today) in self.over_quota:
+                # the server drops the rest of today's lines anyway: skip reading them and start again from now
+                self.ckpt[did] = {"ts": [int(time.time()), 0], "recent": []}
+                continue
             ck = self.ckpt.get(did) or {"ts": [int(horizon.timestamp()), 0], "recent": []}
             max_ts = tuple(ck["ts"])
             # Re-read an overlap window: stdout/stderr lines can be written slightly out of timestamp order.
@@ -747,12 +770,26 @@ class LogCollector:
                         del groups[day]
             except Exception as e:
                 log.warning("log read failed", extra={"container": did[:12], "error": type(e).__name__})
+                if isinstance(e, (TimeoutError, socket.timeout)):
+                    self.slow_until[did] = time.monotonic() + LOG_SLOW_SKIP
+                    progressed = tuple(max_ts) > tuple(ck["ts"])
+                    self.stuck[did] = 0 if progressed else self.stuck.get(did, 0) + 1
+                    if self.stuck[did] >= LOG_STUCK_AFTER:
+                        # Docker cannot reach our checkpoint in time (very large log file): skip the backlog
+                        max_ts = (int(time.time()) - OVERLAP_SECONDS, 0)
+                        self.stuck[did] = 0
+                        self.dropped = True
+                        log.warning("log backlog skipped", extra={"container": did[:12], "detail": "Docker log file too large to read in time; set log rotation"})
+            else:
+                self.stuck.pop(did, None)
             for day, (lines, first, last, _) in groups.items():
                 if lines:
                     self._write_chunk(did, day, lines, first, last)
             keep = sorted(k for k in recent if k[0] >= max_ts[0] - OVERLAP_SECONDS - 1)[-20000:]
             self.ckpt[did] = {"ts": list(max_ts), "recent": [list(k) for k in keep]}
             self._save_ckpt()  # checkpoint only after chunks are durably spooled
+        else:
+            self.cursor = 0
         self._enforce_spool_cap()
         return total
 
@@ -779,6 +816,12 @@ class LogCollector:
             except ApiError as e:
                 if e.status == 429 and e.detail.startswith("Too many requests"):
                     raise  # request rate limit, not the daily quota: keep the chunk and retry after backoff
+                if e.status == 429 and "Daily log volume" in e.detail:
+                    self.over_quota.add((meta.get("docker_id", ""), meta.get("date", "")))
+                    self._drop_container_day(meta.get("docker_id", ""), meta.get("date", ""))
+                    log.info("log chunk discarded", extra={"status": e.status, "detail": e.detail})
+                    self._drop(path)
+                    continue
                 if e.status in (403, 410, 413, 422, 429, 400):
                     # disabled, expired, too large, unsupported, over quota or invalid: never retry this chunk
                     log.info("log chunk discarded", extra={"status": e.status, "detail": e.detail})
@@ -788,6 +831,12 @@ class LogCollector:
                     on_unknown_container()
                 raise
         return sent
+
+    def _drop_container_day(self, docker_id: str, day: str) -> None:
+        """Remove the other spooled chunks of a container day the server refuses, instead of sending each one."""
+        for base in self.pending():
+            if f"_{docker_id[:16]}_{day}_" in base:
+                self._drop(os.path.join(self.spool, base))
 
     def _drop(self, path: str) -> None:
         for ext in (".json", ".gz"):
@@ -1114,6 +1163,8 @@ class Agent:
         self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs", "svc")}
         self.due = {"sample": 0.0, "hb": 0.0, "snap": 0.0, "logs": 5.0, "svc": 3.0}
         self.last_ok: str | None = None
+        self.fatal: int | None = None
+        self.hb_api = Api(cfg["api_url"], cfg["credential"], cfg.get("ca_file"))  # own connection: used by the heartbeat thread
         self._usage_prev: tuple[float, float] | None = None
 
     def _apply_config(self, conf: dict) -> None:
@@ -1131,7 +1182,10 @@ class Agent:
         except ApiError as e:
             if e.status == 401:
                 log.error("agent credential rejected (revoked or deleted server); stopping")
-                sys.exit(3)
+                self.fatal = 3
+                if threading.current_thread() is threading.main_thread():
+                    sys.exit(3)
+                return
             self.bo[name].fail(minimum=300 if e.status in (402, 403) else 0)
             log.warning("api call failed", extra={"task": name, "status": e.status, "detail": e.detail})
         except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as e:
@@ -1158,14 +1212,14 @@ class Agent:
 
     def heartbeat(self) -> None:
         ok, ver, err = self.docker_state
-        r = self.api.call("POST", "/api/v1/agent/heartbeat", {**host_info(), "queue_size": len(self.queue), "docker_available": ok, "docker_version": ver,
+        r = self.hb_api.call("POST", "/api/v1/agent/heartbeat", {**host_info(), "queue_size": len(self.queue), "docker_available": ok, "docker_version": ver,
                                                              "docker_error": err, **self.own_usage()})
         self._apply_config(r.get("config", {}))
 
     def send_metrics(self) -> None:
         while self.queue:
             batch = list(self.queue)[:100]
-            self.api.call("POST", "/api/v1/agent/metrics", {"samples": batch})
+            self.hb_api.call("POST", "/api/v1/agent/metrics", {"samples": batch})
             for _ in batch:
                 self.queue.popleft()
 
@@ -1188,6 +1242,19 @@ class Agent:
         self.collector.collect(self.containers, self.retention)
         self.collector.upload(self.api, lambda: self.due.__setitem__("snap", 0))
 
+    def _pulse(self) -> None:
+        nxt = 0.0
+        while self.fatal is None:
+            if time.monotonic() >= nxt:
+                nxt = time.monotonic() + self.interval
+                try:
+                    self.queue.append(self.metrics.sample())
+                except OSError as e:
+                    log.warning("metric collection failed", extra={"error": type(e).__name__})
+                self._guard("hb", self.heartbeat)
+                self._guard("metrics", self.send_metrics)
+            time.sleep(1)
+
     def log_interval(self) -> float:
         """10 s normally; on hosts with many containers read less often so each upload carries more lines
         (about one chunk per container per cycle, kept under ~300 uploads a minute)."""
@@ -1203,17 +1270,14 @@ class Agent:
             self.metrics.processes()
         except OSError:
             pass
+        # Heartbeat and host metrics run on their own thread and connection, so slow Docker log reads, container
+        # stats or database checks can never hold them back long enough for the host to look offline.
+        threading.Thread(target=self._pulse, name="heartbeat", daemon=True).start()
         start = time.monotonic()
         while True:
+            if self.fatal is not None:
+                sys.exit(self.fatal)
             now = time.monotonic() - start
-            if now >= self.due["sample"]:
-                try:
-                    self.queue.append(self.metrics.sample())
-                except OSError as e:
-                    log.warning("metric collection failed", extra={"error": type(e).__name__})
-                self.due["sample"] = now + self.interval
-                self._guard("hb", self.heartbeat)
-                self._guard("metrics", self.send_metrics)
             if now >= self.due["snap"]:
                 self._guard("snap", self.snapshot)
                 self.due["snap"] = now + max(30, self.interval)

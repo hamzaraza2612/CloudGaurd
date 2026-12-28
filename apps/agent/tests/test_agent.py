@@ -322,3 +322,83 @@ def test_container_option_resolves_container_ip(monkeypatch):
     monkeypatch.setattr(ag, "Docker", D)
     assert ag._host({"container": "/postgres"}) == "172.18.0.4"
     assert ag._host({"host": "db.internal"}) == "db.internal"
+
+
+def test_daily_quota_stops_reading_that_container_until_tomorrow(tmp_path):
+    d = FakeDocker()
+    now = ag.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+    d.lines = [(f"{now}.000000001Z", "stdout", "hi")]
+    col = _collector(tmp_path, d)
+    col.collect(C, 7)
+
+    class OverQuota(FakeApi):
+        def call(self, method, path, body=None, raw=None, timeout=30):
+            raise ag.ApiError(429, "Daily log volume limit reached for this container; lines are being dropped")
+
+    col.upload(OverQuota(), lambda: None)
+    assert col.pending() == [] and col.over_quota
+    reads = []
+    d.logs = lambda *a: reads.append(a) or iter(())
+    assert col.collect(C, 7) == 0 and reads == []  # not read again today
+
+
+def test_slow_container_is_skipped_and_stuck_backlog_moves_on(tmp_path, monkeypatch):
+    calls = []
+
+    class Slow:
+        def logs(self, did, since, tty, cap):
+            calls.append(since)
+            raise TimeoutError()
+            yield  # pragma: no cover
+
+    col = _collector(tmp_path, Slow())
+    col.collect(C, 7)
+    assert len(calls) == 1
+    col.collect(C, 7)
+    assert len(calls) == 1  # skipped while marked slow
+    for _ in range(2):
+        col.slow_until.clear()
+        col.collect(C, 7)
+    # third timed-out read without progress: the checkpoint jumps to now instead of retrying the same backlog forever
+    assert col.ckpt[C[0]["docker_id"]]["ts"][0] >= int(ag.time.time()) - ag.OVERLAP_SECONDS - 2
+
+
+def test_log_cycle_budget_resumes_where_it_stopped(tmp_path, monkeypatch):
+    seen = []
+
+    class Rec:
+        def logs(self, did, since, tty, cap):
+            seen.append(did)
+            return iter(())
+
+    cs = [{"docker_id": str(i) * 64, "log_driver": "json-file"} for i in range(4)]
+    col = _collector(tmp_path, Rec())
+    clock = iter([0, 0, 0, 100, 100, 100, 100, 100, 100, 100] + [200] * 50)
+    monkeypatch.setattr(ag.time, "monotonic", lambda: next(clock))
+    col.collect(cs, 7)
+    assert seen and len(seen) < 4
+    first = len(seen)
+    monkeypatch.setattr(ag.time, "monotonic", lambda: 0)
+    col.collect(cs, 7)
+    assert seen[first] == cs[first]["docker_id"]  # the next cycle starts with the first container left out
+
+
+def test_heartbeat_runs_while_main_loop_is_busy(monkeypatch):
+    a = ag.Agent.__new__(ag.Agent)
+    beats = []
+    a.fatal, a.interval = None, 1
+    a.queue = ag.collections.deque()
+    a.bo = {k: ag.Backoff() for k in ("hb", "metrics")}
+    a.last_ok = None
+
+    class M:
+        def sample(self):
+            return {}
+    a.metrics = M()
+    a.heartbeat = lambda: beats.append(1) or (setattr(a, "fatal", 0) if len(beats) >= 2 else None)
+    a.send_metrics = lambda: None
+    monkeypatch.setattr(ag.time, "sleep", lambda s: None)
+    t = ag.threading.Thread(target=a._pulse, daemon=True)
+    t.start()
+    t.join(5)
+    assert len(beats) >= 2 and not t.is_alive()

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.3 — 2026-12-28
+- **Agent 0.4.2: hosts no longer go offline when Docker is slow.** Heartbeat and host metrics now run on their own
+  thread and connection. Before, one cycle of slow container log reads (30 s timeout each) could hold the heartbeat
+  back for more than 90 s and the host showed offline.
+- Log reading is bounded: 20 s per cycle (the next cycle continues with the containers left out), 10 s read timeout,
+  a container whose read timed out is skipped for 5 minutes, and a backlog Docker cannot serve in time is skipped
+  instead of retried forever.
+- A container over its daily log limit is not read again until the next UTC day, and its spooled chunks for that day
+  are dropped instead of uploaded one by one.
+- `CG_LOG_CONTAINER_DAILY_MAX_BYTES` can be set in `.env`. Docs: troubleshooting for offline hosts, log timeouts and
+  Docker log rotation.
+
 ## 0.6.2 — 2026-12-15
 - **Database monitoring for MongoDB, SQL Server on Linux and RabbitMQ** in the Linux agent, next to PostgreSQL, MySQL,
   Redis and Nginx: connections, operations per second, blocked sessions, deadlocks, cache hit, queue depth, queues

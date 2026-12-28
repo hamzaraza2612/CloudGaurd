@@ -43,6 +43,23 @@ What makes it light: one kept-alive HTTPS connection instead of a TLS handshake 
 parser, and on hosts with many containers logs are read less often (every `containers ÷ 5` seconds, 10–60 s) so each
 upload carries more lines. If the server answers "too many requests" the chunk is kept on disk and retried.
 
+### Host keeps going offline, or "log read failed: TimeoutError"
+Since agent 0.4.2 the heartbeat and host metrics run on their own thread and connection, so slow Docker log reads can
+no longer make a host look offline. Update the agent (below) first. What the log lines mean:
+
+- `log read failed ... TimeoutError`: Docker took more than 10 s to answer for that container's logs, usually because its
+  log file is very large (no rotation). The agent skips that container for 5 minutes; after 3 timed-out reads with no
+  progress it skips the backlog and continues from now (`log backlog skipped`). Fix it at the source with log rotation
+  in `/etc/docker/daemon.json`, then `sudo systemctl restart docker` (applies to containers created afterwards):
+  ```json
+  { "log-driver": "json-file", "log-opts": { "max-size": "50m", "max-file": "3" } }
+  ```
+  or per service in compose: `logging: { driver: json-file, options: { max-size: "50m", max-file: "3" } }`.
+- `log chunk discarded ... Daily log volume limit reached`: that container wrote more than the daily limit (512 MB a
+  container a day by default). The agent stops reading it until the next UTC day. Lower the app's log level, or raise
+  the limit on the CloudGuard server in `.env` with `CG_LOG_CONTAINER_DAILY_MAX_BYTES=1073741824` (1 GB) and
+  `docker compose up -d`.
+
 ### Updating the agent
 After updating the CloudGuard server, update each host's agent (keeps its enrollment):
 ```bash
