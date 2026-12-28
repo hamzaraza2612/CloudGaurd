@@ -47,6 +47,14 @@ upload carries more lines. If the server answers "too many requests" the chunk i
 Since agent 0.4.2 the heartbeat and host metrics run on their own thread and connection, so slow Docker log reads can
 no longer make a host look offline. Update the agent (below) first. What the log lines mean:
 
+- Check what the host says first:
+  ```bash
+  sudo journalctl -u cloudguard-agent --since "2 hours ago" | grep -E '"task": "(hb|metrics)"|agent started|oom|Killed'
+  ```
+  `"task": "hb"` lines are failed heartbeats (with the HTTP status or network error), `agent started` more than once
+  means the agent restarted, and `oom` / `Killed` means it hit its memory limit (`MemoryMax=256M` in the unit).
+- A host counts as offline after 90 s without a heartbeat, or three collection intervals if that is longer. Since
+  0.4.3 a failed heartbeat is retried within 15 s instead of backing off for minutes.
 - `log read failed ... TimeoutError`: Docker took more than 10 s to answer for that container's logs, usually because its
   log file is very large (no rotation). The agent skips that container for 5 minutes; after 3 timed-out reads with no
   progress it skips the backlog and continues from now (`log backlog skipped`). Fix it at the source with log rotation

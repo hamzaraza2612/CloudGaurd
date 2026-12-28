@@ -402,3 +402,10 @@ def test_heartbeat_runs_while_main_loop_is_busy(monkeypatch):
     t.start()
     t.join(5)
     assert len(beats) >= 2 and not t.is_alive()
+
+
+def test_heartbeat_backoff_stays_short():
+    b = ag.Backoff(base=2.0, cap=15.0)
+    for _ in range(20):
+        b.fail()
+    assert b.until - ag.time.monotonic() <= 15 * 1.5 + 0.1

@@ -35,3 +35,20 @@ def test_infra_dashboard_all_hosts_filter_containers_and_isolation(owner):
     o = other.get(f"/api/v1/infra/dashboard?minutes=60&servers={sid1}").json()
     assert o["hosts"] == [] and o["all_hosts"] == [] and o["series"]["cpu"] == {}
     assert owner.get("/api/v1/infra/dashboard?minutes=2").status_code == 422
+
+
+def test_offline_threshold_follows_the_collection_interval():
+    from datetime import timedelta
+
+    from cloudguard.db import utcnow
+    from cloudguard.models import Server
+    from cloudguard.routers.servers import connection_state
+
+    srv = Server(status="active", collect_interval=30, last_seen_at=utcnow() - timedelta(seconds=80))
+    assert connection_state(srv) == "online"
+    srv.last_seen_at = utcnow() - timedelta(seconds=120)
+    assert connection_state(srv) == "offline"
+    srv.collect_interval = 60  # one late heartbeat at a 60 s interval is not offline
+    assert connection_state(srv) == "online"
+    srv.last_seen_at = utcnow() - timedelta(seconds=200)
+    assert connection_state(srv) == "offline"

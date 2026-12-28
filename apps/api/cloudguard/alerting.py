@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from . import channels, emailer, insights, oncall
 from .config import get_settings
+from .liveness import offline_after
 from .db import utcnow
 from .models import Alert, AlertEvent, AlertRule, Slo, Container, Monitor, OrganizationMember, Server, ServerMetric, ServiceInstance, ServiceSample, Span, User
 
@@ -117,9 +118,10 @@ def _eval_servers(db: Session, rule: AlertRule, now) -> int:
         key = f"{rule.id}:{srv.id}"
         if rule.metric == "server_offline":
             silent = (now - srv.last_seen_at).total_seconds()
-            if silent > s.offline_after_seconds + rule.duration_seconds:
+            limit = offline_after(srv)
+            if silent > limit + rule.duration_seconds:
                 n += bool(_trigger(db, rule, key, f"{srv.name} is offline", srv.id, round(silent)))
-            elif silent <= s.offline_after_seconds:
+            elif silent <= limit:
                 _auto_resolve(db, key)
         elif rule.metric in METRIC_COL:
             col = METRIC_COL[rule.metric]

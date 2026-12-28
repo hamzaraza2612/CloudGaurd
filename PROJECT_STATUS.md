@@ -54,7 +54,8 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
   counters charted as rates per process instance; sparse charts readable; Traces page with scatter and filters;
   Live (server-sent events, 0.8 s from export to screen)/5m/10m ranges; services list with sparklines and quiet services kept.
 - 0.6.3: agent 0.4.2 heartbeat on its own thread (slow Docker log reads no longer make a host offline), bounded log
-  reading, daily-limit containers skipped until the next day.
+  reading, daily-limit containers skipped until the next day. Agent 0.4.3: heartbeat retries within 15 s; offline
+  threshold follows the collection interval.
 - 0.6.2: agent checks for MongoDB, SQL Server (Linux, sqlcmd) and RabbitMQ; `--container` for databases in Docker;
   Databases & services page across all hosts (`GET /api/v1/services`).
 
@@ -64,7 +65,7 @@ _Last updated: 2026-12-05 — v0.3: Windows and Kubernetes agents, deeper Linux 
   and `main` is merged into it to take new features.
 
 ## Test results
-- 0.6.3: agent 20 passed (daily limit stops reads, slow container skipped and stuck backlog skipped, read budget resumes
+- 0.6.3: API 96 passed (offline threshold follows the interval); agent 21 passed (daily limit stops reads, slow container skipped and stuck backlog skipped, read budget resumes
   where it stopped, heartbeat thread keeps beating); the new agent ran against the local stack and its heartbeats arrived.
 - 0.6.2: API 95 passed (org-wide services list, MongoDB and RabbitMQ kinds, auth required), agent 16 passed (MongoDB
   password kept off argv, sqlcmd row parsing with the password in the environment, RabbitMQ management API, container IP

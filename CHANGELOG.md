@@ -9,6 +9,10 @@
   instead of retried forever.
 - A container over its daily log limit is not read again until the next UTC day, and its spooled chunks for that day
   are dropped instead of uploaded one by one.
+- Agent 0.4.3: a failed heartbeat is retried within 15 s; before, a few network errors in a row backed it off for up
+  to several minutes and the host showed offline.
+- A host counts as offline after 90 s or three collection intervals, whichever is longer, so a host collecting every
+  60 s or more no longer flaps offline over one late heartbeat.
 - `CG_LOG_CONTAINER_DAILY_MAX_BYTES` can be set in `.env`. Docs: troubleshooting for offline hosts, log timeouts and
   Docker log rotation.
 

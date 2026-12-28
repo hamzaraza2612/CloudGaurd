@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from .. import audit, billing, ratelimit
 from ..config import get_settings
 from ..db import get_db, utcnow
+from ..liveness import offline_after
 from ..deps import OrgCtx, get_server, not_found, org_ctx, require
 from ..models import AgentCredential, Container, ContainerDailyLogFile, ContainerEvent, ContainerStat, ProcessSnapshot, EnrollmentToken, Organization, Server, ServerMetric, ServiceInstance, ServiceSample
 from ..schemas import EnrollTokenIn, LogCollectionIn, ServerPatchIn
@@ -23,7 +24,7 @@ def connection_state(srv: Server) -> str:
     if srv.last_seen_at is None:
         return "pending"
     age = (utcnow() - srv.last_seen_at).total_seconds()
-    return "online" if age <= get_settings().offline_after_seconds else "offline"
+    return "online" if age <= offline_after(srv) else "offline"
 
 
 def server_out(srv: Server, latest: ServerMetric | None = None, containers: int | None = None, org: Organization | None = None) -> dict:
@@ -33,7 +34,7 @@ def server_out(srv: Server, latest: ServerMetric | None = None, containers: int 
         "status": srv.status, "connection": connection_state(srv), "last_seen_at": srv.last_seen_at, "last_metrics_at": srv.last_metrics_at,
         "docker_available": srv.docker_available, "docker_version": srv.docker_version, "docker_error": srv.docker_error,
         "log_collection_enabled": srv.log_collection_enabled, "collect_interval": srv.collect_interval, "created_at": srv.created_at,
-        "offline_after_seconds": get_settings().offline_after_seconds, "platform": srv.platform,
+        "offline_after_seconds": offline_after(srv), "platform": srv.platform,
     }
     if org is not None:
         d["log_collection_effective"] = srv.log_collection_enabled and org.log_collection_enabled

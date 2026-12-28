@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 CONFIG_PATH = os.environ.get("CLOUDGUARD_CONFIG", "/etc/cloudguard/agent.json")
 STATE_DIR = os.environ.get("CLOUDGUARD_STATE_DIR", "/var/lib/cloudguard-agent")
 DOCKER_SOCK = os.environ.get("CLOUDGUARD_DOCKER_SOCK", "/var/run/docker.sock")
@@ -1160,7 +1160,9 @@ class Agent:
         self.cstats = ContainerStats(self.docker)
         self.docker_state = (False, None, "Docker monitoring disabled")
         self.services = Services(cfg.get("services", []))
-        self.bo = {k: Backoff() for k in ("hb", "metrics", "snap", "logs", "svc")}
+        self.bo = {k: Backoff() for k in ("snap", "logs", "svc")}
+        # the heartbeat retries within seconds after a network blip: a long backoff here is what makes a host look offline
+        self.bo.update({k: Backoff(base=2.0, cap=15.0) for k in ("hb", "metrics")})
         self.due = {"sample": 0.0, "hb": 0.0, "snap": 0.0, "logs": 5.0, "svc": 3.0}
         self.last_ok: str | None = None
         self.fatal: int | None = None
